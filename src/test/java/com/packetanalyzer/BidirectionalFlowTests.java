@@ -50,6 +50,7 @@ final class BidirectionalFlowTests {
             LifecycleTests.replay(dir);
             ProtocolTests.http(dir);
             ProtocolTests.tls(dir);
+            ProtocolTests.dns(dir);
             writeSynthetic(input, tcp);
             Files.writeString(dir.resolve("rules.txt"), """
                     [BLOCKED_IPS]

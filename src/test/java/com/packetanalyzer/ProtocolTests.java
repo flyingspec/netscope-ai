@@ -63,6 +63,31 @@ final class ProtocolTests {
         verify(dir, input, "blocked.test", List.of(1L,2L,3L,4L,5L,6L,7L,8L,9L,10L,12L));
     }
 
+    static byte[] question() {
+        return HexFormat.of().parseHex("00010100000100000000000007626c6f636b656404746573740000010001");
+    }
+
+    static void dns(Path dir) throws Exception {
+        Path input = dir.resolve("dns.pcap");
+        byte[] valid = question();
+        try (PcapWriter writer = writer(input)) {
+            byte[] response = valid.clone();
+            response[2] |= (byte)128;
+            write(writer, 1, 17, 53, 123, response);
+            write(writer, 2, 17, 53, 123, Arrays.copyOf(valid, valid.length - 1));
+            byte[] earlier = valid.clone();
+            earlier[13] = 'a';
+            write(writer, 3, 17, 53, 123, earlier);
+            write(writer, 4, 17, 53, 123, valid);
+            write(writer, 5, 6, 53, 456, valid);
+            byte[] framed = new byte[2 + valid.length];
+            framed[1] = (byte)valid.length;
+            System.arraycopy(valid, 0, framed, 2, valid.length);
+            write(writer, 6, 6, 53, 456, framed);
+        }
+        verify(dir, input, "blocked.test", List.of(1L,2L,3L,5L));
+    }
+
     static PcapWriter writer(Path path) {
         PcapWriter writer = new PcapWriter();
         check(writer.open(path.toString()) && writer.writeGlobalHeader(new PcapGlobalHeader(

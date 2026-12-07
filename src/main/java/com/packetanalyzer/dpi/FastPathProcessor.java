@@ -111,7 +111,9 @@ public class FastPathProcessor {
             return PacketAction.DROP;
         }
 
-        if (job.getTuple().getProtocol() == 6 && job.getTuple().getDstPort() == 80) {
+        if (job.getTuple().getDstPort() == 53 || job.getTuple().getSrcPort() == 53) {
+            DnsExtractor.inspect(job, conn, connTracker);
+        } else if (job.getTuple().getProtocol() == 6 && job.getTuple().getDstPort() == 80) {
             if (HttpHostExtractor.inspect(job, conn, connTracker)) classificationHits.incrementAndGet();
         } else if (!conn.classified() && job.getPayloadLength() > 0) {
             inspectPayload(job, conn);
@@ -133,14 +135,6 @@ public class FastPathProcessor {
             return;
         }
 
-
-        if (job.getTuple().getDstPort() == 53 || job.getTuple().getSrcPort() == 53) {
-            Optional<String> domain = DnsExtractor.extractQuery(data, payloadOffset, payloadLen);
-            if (domain.isPresent()) {
-                connTracker.classifyConnection(conn, AppType.DNS, domain.get());
-                return;
-            }
-        }
 
         if (job.getTuple().getProtocol() == 6 && job.getTuple().getDstPort() == 443) {
             conn.setAppType(AppType.HTTPS);

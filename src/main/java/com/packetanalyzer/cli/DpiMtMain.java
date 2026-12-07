@@ -6,6 +6,7 @@ import com.packetanalyzer.dpi.Connection;
 import com.packetanalyzer.dpi.ConnectionTracker;
 import com.packetanalyzer.dpi.PacketAction;
 import com.packetanalyzer.dpi.HttpHostExtractor;
+import com.packetanalyzer.dpi.DnsExtractor;
 import com.packetanalyzer.dpi.PacketJob;
 import com.packetanalyzer.dpi.RuleManager;
 import com.packetanalyzer.dpi.SniExtractor;
@@ -89,7 +90,9 @@ public final class DpiMtMain {
                 processed.incrementAndGet();
                 PacketJob pkt = pktOpt.get();
                 Connection flow = flows.observe(pkt);
-                if (pkt.getTuple().getProtocol() == 6 && pkt.getTuple().getDstPort() == 80) {
+                if (pkt.getTuple().getDstPort() == 53 || pkt.getTuple().getSrcPort() == 53) {
+                    DnsExtractor.inspect(pkt, flow, flows);
+                } else if (pkt.getTuple().getProtocol() == 6 && pkt.getTuple().getDstPort() == 80) {
                     HttpHostExtractor.inspect(pkt, flow, flows);
                 } else if (!flow.classified()) {
                     classifyFlow(pkt, flow);
@@ -119,11 +122,6 @@ public final class DpiMtMain {
                     flows.classifyConnection(flow, AppType.sniToAppType(sni.get()), sni.get());
                     return;
                 }
-            }
-
-            if (pkt.getTuple().getDstPort() == 53 || pkt.getTuple().getSrcPort() == 53) {
-                flows.classifyConnection(flow, AppType.DNS, "");
-                return;
             }
 
             if (pkt.getTuple().getProtocol() == 6 && pkt.getTuple().getDstPort() == 443) {
