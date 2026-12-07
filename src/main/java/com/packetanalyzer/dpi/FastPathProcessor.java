@@ -142,13 +142,13 @@ public class FastPathProcessor {
             }
         }
 
-        if (job.getTuple().getDstPort() == 443) {
-            connTracker.classifyConnection(conn, AppType.HTTPS, "");
+        if (job.getTuple().getProtocol() == 6 && job.getTuple().getDstPort() == 443) {
+            conn.setAppType(AppType.HTTPS);
         }
     }
 
     private boolean tryExtractSni(PacketJob job, Connection conn) {
-        if (job.getTuple().getDstPort() != 443 && job.getPayloadLength() < 50) {
+        if (job.getTuple().getProtocol() != 6 || (job.getTuple().getDstPort() != 443 && job.getPayloadLength() < 50)) {
             return false;
         }
         int payloadOffset = job.getPayloadOffset();

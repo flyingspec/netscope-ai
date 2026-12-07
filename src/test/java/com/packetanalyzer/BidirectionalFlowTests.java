@@ -49,6 +49,7 @@ final class BidirectionalFlowTests {
             Path input = dir.resolve("flows.pcap");
             LifecycleTests.replay(dir);
             ProtocolTests.http(dir);
+            ProtocolTests.tls(dir);
             writeSynthetic(input, tcp);
             Files.writeString(dir.resolve("rules.txt"), """
                     [BLOCKED_IPS]

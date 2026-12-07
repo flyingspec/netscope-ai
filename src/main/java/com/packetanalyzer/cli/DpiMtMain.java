@@ -112,7 +112,7 @@ public final class DpiMtMain {
         }
 
         private void classifyFlow(PacketJob pkt, Connection flow) {
-            if (pkt.getTuple().getDstPort() == 443 && pkt.getPayloadLength() > 5) {
+            if (pkt.getTuple().getProtocol() == 6 && (pkt.getTuple().getDstPort() == 443 || pkt.getPayloadLength() >= 50)) {
                 Optional<String> sni = SniExtractor.extract(
                         pkt.getData(), pkt.getPayloadOffset(), pkt.getPayloadLength());
                 if (sni.isPresent()) {
@@ -126,7 +126,7 @@ public final class DpiMtMain {
                 return;
             }
 
-            if (pkt.getTuple().getDstPort() == 443) {
+            if (pkt.getTuple().getProtocol() == 6 && pkt.getTuple().getDstPort() == 443) {
                 flow.setAppType(AppType.HTTPS);
             }
         }

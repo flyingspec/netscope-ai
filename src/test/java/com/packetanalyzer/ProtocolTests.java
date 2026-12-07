@@ -1,6 +1,9 @@
 package com.packetanalyzer;
 
 import com.packetanalyzer.dpi.FiveTuple;
+import com.packetanalyzer.dpi.SniExtractor;
+import java.util.HexFormat;
+import java.util.Arrays;
 import com.packetanalyzer.dpi.HttpHostExtractor;
 import com.packetanalyzer.pcap.*;
 import java.nio.charset.StandardCharsets;
@@ -33,6 +36,31 @@ final class ProtocolTests {
             }
         }
         verify(dir, input, "blocked.test", List.of(1L, 2L, 3L, 4L, 5L, 7L));
+    }
+
+    static byte[] hello() {
+        return HexFormat.of().parseHex("1603030044010000400303000102030405060708090a0b0c0d0e0f101112131415"
+                + "161718191a1b1c1d1e1f000002002f0100001500000011000f00000c626c6f636b65642e74657374");
+    }
+
+    static void tls(Path dir) throws Exception {
+        Path input = dir.resolve("tls.pcap");
+        byte[] valid = hello();
+        try (PcapWriter writer = writer(input)) {
+            int id = 0;
+            for (int field : new int[]{4, 8, 43, 45, 48, 51, 55, 57, 60}) {
+                byte[] invalid = valid.clone();
+                invalid[field]--;
+                check(SniExtractor.extract(invalid, 0, invalid.length).isEmpty(), "Invalid TLS length " + field);
+                write(writer, ++id, 6, 443, id, invalid);
+            }
+            byte[] absent = valid.clone();
+            absent[53] = 42; // Valid unknown extension in place of SNI.
+            write(writer, 10, 6, 443, 10, absent);
+            write(writer, 11, 6, 443, 10, valid);
+            write(writer, 12, 17, 443, 10, valid);
+        }
+        verify(dir, input, "blocked.test", List.of(1L,2L,3L,4L,5L,6L,7L,8L,9L,10L,12L));
     }
 
     static PcapWriter writer(Path path) {
