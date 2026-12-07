@@ -27,9 +27,14 @@ public class FpManager {
 
     public FpManager(int numFps, RuleManager ruleManager,
                      FastPathProcessor.PacketOutputCallback outputCallback, int queueCapacity) {
+        this(numFps, ruleManager, outputCallback, queueCapacity, ConnectionTracker.DEFAULT_LIMIT);
+    }
+
+    public FpManager(int numFps, RuleManager ruleManager,
+                     FastPathProcessor.PacketOutputCallback outputCallback, int queueCapacity, int flowLimit) {
         this.fps = new ArrayList<>(numFps);
         for (int i = 0; i < numFps; i++) {
-            fps.add(new FastPathProcessor(i, ruleManager, outputCallback, queueCapacity));
+            fps.add(new FastPathProcessor(i, ruleManager, outputCallback, queueCapacity, flowLimit));
         }
         System.out.println("[FPManager] Created " + numFps + " fast path processors");
     }

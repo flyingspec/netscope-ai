@@ -17,6 +17,7 @@ public class PacketJob {
     private final int payloadOffset;
     private final int payloadLength;
     private final int tcpFlags;
+    private long captureMicros;
     private long originalLength;
     private final long tsSec;
     private final long tsUsec;
@@ -36,6 +37,7 @@ public class PacketJob {
         this.payloadOffset = payloadOffset;
         this.payloadLength = payloadLength;
         this.tcpFlags = tcpFlags;
+        this.captureMicros = tsSec * 1_000_000L + tsUsec;
         this.tsSec = tsSec;
         this.tsUsec = tsUsec;
     }
@@ -51,6 +53,8 @@ public class PacketJob {
     public int getPayloadLength() { return payloadLength; }
     public int getTcpFlags() { return tcpFlags; }
     public long getOriginalLength() { return originalLength; }
+    public long getCaptureMicros() { return captureMicros; }
+
     public long getTsSec() { return tsSec; }
     public long getTsUsec() { return tsUsec; }
 
@@ -58,6 +62,10 @@ public class PacketJob {
      * Constructs a self-contained {@link PacketJob} from a raw and parsed packet.
      */
     public static PacketJob fromParsed(RawPacket raw, ParsedPacket parsed, long packetId) {
+        return fromParsed(raw, parsed, packetId, raw.getHeader().getTsSec() * 1_000_000L + raw.getHeader().getTsUsec());
+    }
+
+    public static PacketJob fromParsed(RawPacket raw, ParsedPacket parsed, long packetId, long captureMicros) {
         FiveTuple tuple = new FiveTuple(
                 parsed.getSrcIpRaw(),
                 parsed.getDestIpRaw(),
@@ -78,6 +86,7 @@ public class PacketJob {
                 raw.getHeader().getTsSec(),
                 raw.getHeader().getTsUsec()
         );
+        job.captureMicros = captureMicros;
         job.originalLength = raw.getHeader().getOrigLen();
         return job;
     }

@@ -47,6 +47,7 @@ final class BidirectionalFlowTests {
         Path dir = Files.createTempDirectory("netscope-flows-");
         try {
             Path input = dir.resolve("flows.pcap");
+            LifecycleTests.replay(dir);
             writeSynthetic(input, tcp);
             Files.writeString(dir.resolve("rules.txt"), """
                     [BLOCKED_IPS]
@@ -106,7 +107,7 @@ final class BidirectionalFlowTests {
         }
     }
 
-    private static byte[] frame(FiveTuple tuple, int payloadLength) {
+    static byte[] frame(FiveTuple tuple, int payloadLength) {
         boolean tcp = tuple.getProtocol() == 6;
         int transportLength = (tcp ? 20 : 8) + payloadLength;
         ByteBuffer frame = ByteBuffer.allocate(14 + 20 + transportLength);

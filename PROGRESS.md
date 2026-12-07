@@ -16,4 +16,12 @@ Both CLIs accept `--verbose` to report the owner and directional packet and byte
 
 Local verification on 7 December 2026 passed 302 assertions with `./build.ps1 -Test` and 554 including the reference capture with `java -cp out com.packetanalyzer.PacketAnalyzerTestSuite ../Packet_analyzer/test_dpi.pcap`. Both CLIs ran with one worker and with two load balancers and two workers each. All four reference runs accounted for 77 packets, 43 observed directional tuples and 27 logical conversations, with exactly one owner and matching directional counts for every conversation. The synthetic policy fixture produced the same forwarded records across all four runs, including their timestamps, captured bytes and original wire lengths.
 
-Milestone 1 is complete locally. Milestone 2 covers transport lifecycle, expiration and bounded retention and awaits approval.
+Milestone 1 was pushed as `8b08bd5`. Its [Windows CI run](https://github.com/flyingspec/netscope-ai/actions/runs/47898621474) passed.
+
+## Phase 2 Milestone 2 — Flow lifecycle and retention
+
+Both offline engines use the same worker-local tracker. TCP establishment requires an initiator SYN, a reverse SYN-ACK and a subsequent initiator ACK. Captures beginning without the initial SYN are marked midstream. One FIN half-closes the conversation, FINs from both directions close it, and RST closes it immediately. Transport transitions preserve classification and blocking. A bare SYN following observed closure begins a fresh generation with fresh counters, evidence and policy. These transitions use observed flags and direction. Sequence-number validation and undetected closes remain limitations.
+
+Idle expiry uses the largest capture timestamp observed by the reader through the current record. Each worker advances on its next packet and all workers advance at EOF. An entry expires at 60 idle seconds for UDP or 300 for TCP. Earlier timestamps cannot move the clock backward. Closed entries retain trailing packets until expiry, eviction or a new generation. At capacity, a worker evicts its least recently touched entry. The default cap is 100,000 conversations per worker, configurable through `--flow-limit`. The reports count expiry, capacity eviction and tuple reuse separately. Retained entries supply the end-of-run domain inventory.
+
+On 8 December 2026 the self-contained suite passed 361 assertions locally. Including the reference capture passed 613. Both CLIs passed one- and four-worker replays that check exact forwarded records after a blocked reset and tuple reuse, capture-time gaps, capacity pressure and backward timestamps. The reference still yields 27 conversations from 43 directional tuples. The next milestone is shared protocol-aware DPI extraction.

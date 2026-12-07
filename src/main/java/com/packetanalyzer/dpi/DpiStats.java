@@ -23,8 +23,20 @@ public class DpiStats {
     public final AtomicLong otherPackets = new AtomicLong(0);
     public final AtomicLong activeConnections = new AtomicLong(0);
 
+    private long captureMicros;
+    private long expired, evicted, reused;
+
+    public void addRetention(ConnectionTracker.TrackerStats tracker) {
+        expired += tracker.expired();
+        evicted += tracker.evicted();
+        reused += tracker.reused();
+    }
+
+    public long getCaptureMicros() { return captureMicros; }
+
     /** Account for a complete record before deciding if it can enter the DPI workers. */
     public ParsedPacket parseForFiltering(RawPacket raw, boolean ethernet) {
+        captureMicros = Math.max(captureMicros, raw.getHeader().getTsSec() * 1_000_000L + raw.getHeader().getTsUsec());
         totalPackets.incrementAndGet();
         totalBytes.addAndGet(raw.getData().length);
         if (!ethernet) {
@@ -60,7 +72,8 @@ public class DpiStats {
     }
 
     public String inputReport() {
-        return "  Read: " + totalPackets.get() + "\n"
+        return "  Expired flows: " + expired + "\n  Evicted flows: " + evicted + "\n  Reused flows: " + reused + "\n"
+                + "  Read: " + totalPackets.get() + "\n"
                 + "  Parsed: " + parsedPackets.get() + "\n"
                 + "  Skipped: " + skippedPackets.get() + "\n"
                 + "  Errored: " + erroredPackets.get() + "\n"

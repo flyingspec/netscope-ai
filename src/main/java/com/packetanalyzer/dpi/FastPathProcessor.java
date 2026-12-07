@@ -46,9 +46,14 @@ public class FastPathProcessor {
 
     public FastPathProcessor(int fpId, RuleManager ruleManager,
                              PacketOutputCallback outputCallback, int queueCapacity) {
+        this(fpId, ruleManager, outputCallback, queueCapacity, ConnectionTracker.DEFAULT_LIMIT);
+    }
+
+    public FastPathProcessor(int fpId, RuleManager ruleManager,
+                             PacketOutputCallback outputCallback, int queueCapacity, int flowLimit) {
         this.fpId = fpId;
         this.inputQueue = new ThreadSafeQueue<>(queueCapacity);
-        this.connTracker = new ConnectionTracker(fpId);
+        this.connTracker = new ConnectionTracker(fpId, flowLimit);
         this.ruleManager = ruleManager;
         this.outputCallback = outputCallback;
     }

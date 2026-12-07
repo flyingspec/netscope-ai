@@ -19,6 +19,13 @@ public class DpiEngine {
     public static class Config {
         private int numLoadBalancers = 2;
         private int fpsPerLb = 2;
+        private int flowLimit = ConnectionTracker.DEFAULT_LIMIT;
+        public int getFlowLimit() { return flowLimit; }
+        public void setFlowLimit(int limit) {
+            if (limit < 1) throw new IllegalArgumentException("Positive flow limit required");
+            flowLimit = limit;
+        }
+
         private int queueSize = 10_000;
         private String rulesFile = "";
         private boolean verbose = false;
@@ -79,7 +86,7 @@ public class DpiEngine {
         }
 
         int totalFps = config.getNumLoadBalancers() * config.getFpsPerLb();
-        fpManager = new FpManager(totalFps, ruleManager, this::handleOutput, config.getQueueSize());
+        fpManager = new FpManager(totalFps, ruleManager, this::handleOutput, config.getQueueSize(), config.getFlowLimit());
         lbManager = new LbManager(config.getNumLoadBalancers(), config.getFpsPerLb(),
                 fpManager.getQueues(), config.getQueueSize());
 
@@ -158,6 +165,11 @@ public class DpiEngine {
             readerThread = new Thread(() -> readerThreadFunc(reader), "DPI-Reader");
             readerThread.start();
             waitForCompletion();
+            for (int i = 0; i < fpManager.getNumFPs(); i++) {
+                ConnectionTracker tracker = fpManager.getFP(i).getConnectionTracker();
+                tracker.advanceCaptureTime(stats.getCaptureMicros());
+                stats.addRetention(tracker.getStats());
+            }
             stats.activeConnections.set(fpManager.getAggregatedStats().totalConnections());
             System.out.print(generateReport());
             if (config.isVerbose()) {
@@ -182,7 +194,7 @@ public class DpiEngine {
                 if (parsed == null) {
                     continue;
                 }
-                PacketJob job = PacketJob.fromParsed(raw, parsed, packetId++);
+                PacketJob job = PacketJob.fromParsed(raw, parsed, packetId++, stats.getCaptureMicros());
                 LoadBalancer lb = lbManager.getLBForPacket(job.getFlowKey());
                 lb.getInputQueue().push(job);
             }

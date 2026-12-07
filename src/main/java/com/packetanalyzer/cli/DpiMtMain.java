@@ -35,14 +35,10 @@ public final class DpiMtMain {
     private static final class MtStats extends DpiStats {
         final Object appLock = new Object();
         final Map<AppType, Long> appCounts = new EnumMap<>(AppType.class);
-        final Map<String, AppType> detectedSnis = new HashMap<>();
 
-        void recordApp(AppType app, String sni) {
+        void recordApp(AppType app) {
             synchronized (appLock) {
                 appCounts.merge(app, 1L, Long::sum);
-                if (sni != null && !sni.isEmpty()) {
-                    detectedSnis.put(sni, app);
-                }
             }
         }
     }
@@ -57,8 +53,8 @@ public final class DpiMtMain {
         private final AtomicLong processed = new AtomicLong(0);
         private Thread thread;
 
-        FastPathWorker(int id, RuleManager rules, MtStats stats, ThreadSafeQueue<PacketJob> outputQueue) {
-            this.flows = new ConnectionTracker(id);
+        FastPathWorker(int id, RuleManager rules, MtStats stats, ThreadSafeQueue<PacketJob> outputQueue, int flowLimit) {
+            this.flows = new ConnectionTracker(id, flowLimit);
             this.rules = rules;
             this.stats = stats;
             this.outputQueue = outputQueue;
@@ -101,7 +97,7 @@ public final class DpiMtMain {
                     drop = reason.isPresent();
                     if (drop && reason.get().appliesToConversation()) flows.blockConnection(flow);
                 }
-                stats.recordApp(flow.getAppType(), flow.getSni());
+                stats.recordApp(flow.getAppType());
 
                 if (drop) {
                     stats.droppedPackets.incrementAndGet();
@@ -197,10 +193,10 @@ public final class DpiMtMain {
     private final List<LoadBalancerWorker> lbs = new ArrayList<>();
 
     public DpiMtMain(int numLbs, int fpsPerLb) {
-        this(numLbs, fpsPerLb, false);
+        this(numLbs, fpsPerLb, false, ConnectionTracker.DEFAULT_LIMIT);
     }
 
-    private DpiMtMain(int numLbs, int fpsPerLb, boolean verbose) {
+    private DpiMtMain(int numLbs, int fpsPerLb, boolean verbose, int flowLimit) {
         this.verbose = verbose;
         int totalFps = numLbs * fpsPerLb;
         System.out.println();
@@ -212,7 +208,7 @@ public final class DpiMtMain {
         System.out.println("╚══════════════════════════════════════════════════════════════╝\n");
 
         for (int i = 0; i < totalFps; i++) {
-            fps.add(new FastPathWorker(i, rules, stats, outputQueue));
+            fps.add(new FastPathWorker(i, rules, stats, outputQueue, flowLimit));
         }
 
         for (int lb = 0; lb < numLbs; lb++) {
@@ -251,7 +247,7 @@ public final class DpiMtMain {
                 if (parsed == null) {
                     continue;
                 }
-                PacketJob pkt = PacketJob.fromParsed(raw, parsed, pktId++);
+                PacketJob pkt = PacketJob.fromParsed(raw, parsed, pktId++, stats.getCaptureMicros());
                 int lbIdx = Math.floorMod(pkt.getFlowKey().hashCode(), lbs.size());
                 lbs.get(lbIdx).queue().push(pkt);
             }
@@ -270,6 +266,10 @@ public final class DpiMtMain {
             outputThread.join();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        }
+        for (FastPathWorker fp : fps) {
+            fp.flows.advanceCaptureTime(stats.getCaptureMicros());
+            stats.addRetention(fp.flows.getStats());
         }
         stats.activeConnections.set(fps.stream().mapToLong(fp -> fp.flows.getActiveCount()).sum());
         printReport();
@@ -326,9 +326,15 @@ public final class DpiMtMain {
 
             System.out.println("╚══════════════════════════════════════════════════════════════╝");
 
-            if (!stats.detectedSnis.isEmpty()) {
+            Map<String, AppType> detectedSnis = new HashMap<>();
+            for (FastPathWorker fp : fps) {
+                fp.flows.forEach(flow -> {
+                    if (!flow.getSni().isEmpty()) detectedSnis.put(flow.getSni(), flow.getAppType());
+                });
+            }
+            if (!detectedSnis.isEmpty()) {
                 System.out.println("\n[Detected Domains/SNIs]");
-                for (Map.Entry<String, AppType> entry : stats.detectedSnis.entrySet()) {
+                for (Map.Entry<String, AppType> entry : detectedSnis.entrySet()) {
                     System.out.println("  - " + entry.getKey() + " -> " + entry.getValue().getDisplayName());
                 }
             }
@@ -350,7 +356,7 @@ public final class DpiMtMain {
             return;
         }
         DpiMtMain engine = new DpiMtMain(options.config.getNumLoadBalancers(), options.config.getFpsPerLb(),
-                options.config.isVerbose());
+                options.config.isVerbose(), options.config.getFlowLimit());
         if (!options.applyRules(engine.rules) || !engine.process(args[0], args[1])) {
             System.err.println("Failed to process file");
             System.exit(1);
@@ -370,6 +376,7 @@ public final class DpiMtMain {
                   --block-ip <ip>        Block source IP
                   --block-app <app>      Block application (YouTube, Facebook, etc.)
                   --block-domain <dom>   Block domain (substring or *.wildcard match)
+                  --flow-limit <n>       Maximum retained flows per worker (default: 100000)
                   --verbose              Report worker and directional counts per flow
                   --rules <file>         Load blocking rules from file
                   --lbs <n>              Number of load balancer threads (default: 2)
