@@ -105,11 +105,11 @@ public class ConnectionTracker {
     public synchronized void classifyConnection(Connection conn, AppType app, String sni) {
         if (conn == null) return;
         if (!conn.classified()) {
-            conn.setAppType(app);
-            conn.setSni(sni);
             conn.markClassified();
             classifiedCount++;
         }
+        conn.setAppType(app);
+        conn.setSni(sni);
     }
 
     public synchronized void blockConnection(Connection conn) {

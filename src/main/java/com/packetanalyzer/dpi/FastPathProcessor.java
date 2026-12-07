@@ -111,7 +111,9 @@ public class FastPathProcessor {
             return PacketAction.DROP;
         }
 
-        if (!conn.classified() && job.getPayloadLength() > 0) {
+        if (job.getTuple().getProtocol() == 6 && job.getTuple().getDstPort() == 80) {
+            if (HttpHostExtractor.inspect(job, conn, connTracker)) classificationHits.incrementAndGet();
+        } else if (!conn.classified() && job.getPayloadLength() > 0) {
             inspectPayload(job, conn);
         }
 
@@ -131,9 +133,6 @@ public class FastPathProcessor {
             return;
         }
 
-        if (tryExtractHttpHost(job, conn)) {
-            return;
-        }
 
         if (job.getTuple().getDstPort() == 53 || job.getTuple().getSrcPort() == 53) {
             Optional<String> domain = DnsExtractor.extractQuery(data, payloadOffset, payloadLen);
@@ -143,9 +142,7 @@ public class FastPathProcessor {
             }
         }
 
-        if (job.getTuple().getDstPort() == 80) {
-            connTracker.classifyConnection(conn, AppType.HTTP, "");
-        } else if (job.getTuple().getDstPort() == 443) {
+        if (job.getTuple().getDstPort() == 443) {
             connTracker.classifyConnection(conn, AppType.HTTPS, "");
         }
     }
@@ -167,32 +164,6 @@ public class FastPathProcessor {
             AppType app = AppType.sniToAppType(sni.get());
             connTracker.classifyConnection(conn, app, sni.get());
             if (app != AppType.UNKNOWN && app != AppType.HTTPS) {
-                classificationHits.incrementAndGet();
-            }
-            return true;
-        }
-        return false;
-    }
-
-    private boolean tryExtractHttpHost(PacketJob job, Connection conn) {
-        if (job.getTuple().getDstPort() != 80) {
-            return false;
-        }
-        int payloadOffset = job.getPayloadOffset();
-        int payloadLen = job.getPayloadLength();
-        byte[] data = job.getData();
-        if (payloadOffset >= data.length || payloadLen <= 0) {
-            return false;
-        }
-
-        Optional<String> host = HttpHostExtractor.extract(data, payloadOffset, payloadLen);
-        if (host.isPresent()) {
-            AppType app = AppType.sniToAppType(host.get());
-            if (app == AppType.HTTPS) {
-                app = AppType.HTTP;
-            }
-            connTracker.classifyConnection(conn, app, host.get());
-            if (app != AppType.UNKNOWN && app != AppType.HTTP) {
                 classificationHits.incrementAndGet();
             }
             return true;

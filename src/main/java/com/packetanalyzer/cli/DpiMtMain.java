@@ -89,7 +89,11 @@ public final class DpiMtMain {
                 processed.incrementAndGet();
                 PacketJob pkt = pktOpt.get();
                 Connection flow = flows.observe(pkt);
-                if (!flow.classified()) classifyFlow(pkt, flow);
+                if (pkt.getTuple().getProtocol() == 6 && pkt.getTuple().getDstPort() == 80) {
+                    HttpHostExtractor.inspect(pkt, flow, flows);
+                } else if (!flow.classified()) {
+                    classifyFlow(pkt, flow);
+                }
                 boolean drop = flow.getAction() == PacketAction.DROP;
                 if (!drop) {
                     var reason = rules.shouldBlock(pkt.getTuple().getSrcIp(), pkt.getTuple().getDstPort(),
@@ -117,16 +121,6 @@ public final class DpiMtMain {
                 }
             }
 
-            if (pkt.getTuple().getDstPort() == 80 && pkt.getPayloadLength() > 10) {
-                Optional<String> host = HttpHostExtractor.extract(
-                        pkt.getData(), pkt.getPayloadOffset(), pkt.getPayloadLength());
-                if (host.isPresent()) {
-                    AppType app = AppType.sniToAppType(host.get());
-                    flows.classifyConnection(flow, app == AppType.HTTPS ? AppType.HTTP : app, host.get());
-                    return;
-                }
-            }
-
             if (pkt.getTuple().getDstPort() == 53 || pkt.getTuple().getSrcPort() == 53) {
                 flows.classifyConnection(flow, AppType.DNS, "");
                 return;
@@ -134,8 +128,6 @@ public final class DpiMtMain {
 
             if (pkt.getTuple().getDstPort() == 443) {
                 flow.setAppType(AppType.HTTPS);
-            } else if (pkt.getTuple().getDstPort() == 80) {
-                flow.setAppType(AppType.HTTP);
             }
         }
     }
