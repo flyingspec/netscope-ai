@@ -12,10 +12,12 @@ import java.nio.ByteOrder;
  */
 public class PcapWriter implements AutoCloseable {
     private OutputStream outputStream;
+    private boolean failed;
     private final Object writeLock = new Object();
 
     public boolean open(String filename) {
         close();
+        failed = false;
         try {
             outputStream = new BufferedOutputStream(new FileOutputStream(filename));
             return true;
@@ -42,12 +44,18 @@ public class PcapWriter implements AutoCloseable {
                 outputStream.write(buf.array());
                 return true;
             } catch (IOException e) {
+                failed = true;
+                System.err.println("Cannot write output PCAP: " + e.getMessage());
                 return false;
             }
         }
     }
 
     public boolean writePacket(long tsSec, long tsUsec, byte[] data) {
+        return data != null && writePacket(tsSec, tsUsec, data, data.length);
+    }
+
+    public boolean writePacket(long tsSec, long tsUsec, byte[] data, long originalLength) {
         synchronized (writeLock) {
             if (outputStream == null || data == null) {
                 return false;
@@ -56,12 +64,14 @@ public class PcapWriter implements AutoCloseable {
             buf.putInt((int) tsSec);
             buf.putInt((int) tsUsec);
             buf.putInt(data.length);
-            buf.putInt(data.length);
+            buf.putInt((int) originalLength);
             try {
                 outputStream.write(buf.array());
                 outputStream.write(data);
                 return true;
             } catch (IOException e) {
+                failed = true;
+                System.err.println("Cannot write output PCAP: " + e.getMessage());
                 return false;
             }
         }
@@ -75,15 +85,21 @@ public class PcapWriter implements AutoCloseable {
 
     @Override
     public void close() {
+        finish();
+    }
+
+    public boolean finish() {
         synchronized (writeLock) {
             if (outputStream != null) {
                 try {
-                    outputStream.flush();
                     outputStream.close();
-                } catch (IOException ignored) {
+                } catch (IOException e) {
+                    failed = true;
+                    System.err.println("Cannot finish output PCAP: " + e.getMessage());
                 }
                 outputStream = null;
             }
+            return !failed;
         }
     }
 }

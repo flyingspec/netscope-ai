@@ -5,6 +5,7 @@ import com.packetanalyzer.parser.ParsedPacket;
 import com.packetanalyzer.pcap.PcapReader;
 import com.packetanalyzer.pcap.RawPacket;
 
+import java.io.UncheckedIOException;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
@@ -45,29 +46,42 @@ public final class PacketAnalyzerMain {
 
             int packetCount = 0;
             int parseErrors = 0;
+            int skipped = 0;
             RawPacket raw;
 
-            while ((raw = reader.readNextPacket()) != null) {
-                packetCount++;
-                ParsedPacket parsed = PacketParser.parse(raw);
-                if (parsed != null) {
-                    printPacketSummary(parsed, packetCount);
-                } else {
-                    System.err.println("Warning: Failed to parse packet #" + packetCount);
-                    parseErrors++;
-                }
+            boolean readFailed = false;
+            try {
+                while ((raw = reader.readNextPacket()) != null) {
+                    packetCount++;
+                    ParsedPacket parsed = reader.isEthernet() ? PacketParser.parse(raw) : null;
+                    if (parsed != null) {
+                        printPacketSummary(parsed, packetCount);
+                    } else if (!reader.isEthernet()) {
+                        skipped++;
+                    } else {
+                        System.err.println("Warning: Failed to parse packet #" + packetCount);
+                        parseErrors++;
+                    }
 
-                if (maxPackets > 0 && packetCount >= maxPackets) {
-                    System.out.println("\n(Stopped after " + maxPackets + " packets)");
-                    break;
+                    if (maxPackets > 0 && packetCount >= maxPackets) {
+                        System.out.println("\n(Stopped after " + maxPackets + " packets)");
+                        break;
+                    }
                 }
+            } catch (UncheckedIOException e) {
+                System.err.println(e.getMessage());
+                readFailed = true;
             }
 
             System.out.println("\n====================================");
             System.out.println("Summary:");
             System.out.println("  Total packets read:  " + packetCount);
+            System.out.println("  Parsed:              " + (packetCount - parseErrors - skipped));
+            System.out.println("  Skipped:             " + skipped);
             System.out.println("  Parse errors:        " + parseErrors);
+            System.out.println("  Record read errors:  " + (readFailed ? 1 : 0));
             System.out.println("====================================");
+            if (readFailed) System.exit(1);
         }
     }
 
@@ -96,6 +110,11 @@ public final class PacketAnalyzerMain {
             System.out.println("  Destination IP: " + pkt.getDestIp());
             System.out.println("  Protocol:       " + PacketParser.protocolToString(pkt.getProtocol()));
             System.out.println("  TTL:            " + pkt.getTtl());
+        }
+
+        if (pkt.getIcmpType() >= 0) {
+            System.out.println("\n[ICMP]");
+            System.out.println("  Type: " + pkt.getIcmpType() + "  Code: " + pkt.getIcmpCode());
         }
 
         if (pkt.isHasTcp()) {

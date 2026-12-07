@@ -73,9 +73,6 @@ public class LoadBalancer {
         while (running.get() || !inputQueue.empty()) {
             Optional<PacketJob> jobOpt = inputQueue.popWithTimeout(100);
             if (jobOpt.isEmpty()) {
-                if (!running.get()) {
-                    break;
-                }
                 continue;
             }
             PacketJob job = jobOpt.get();

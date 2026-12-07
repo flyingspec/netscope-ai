@@ -40,7 +40,7 @@ public final class PacketAnalyzerTestSuite {
 
     private static int passed = 0;
 
-    private static void check(boolean condition, String message) {
+    static void check(boolean condition, String message) {
         if (!condition) {
             throw new AssertionError("FAILED: " + message);
         }
@@ -57,6 +57,7 @@ public final class PacketAnalyzerTestSuite {
         String fixture = "src/test/resources/offline.pcap";
         testPacketExtraction(fixture, 4, 2, 1, 1);
         testOfflineDomainFilter(fixture);
+        OfflineHardeningTests.run(Path.of(fixture));
         if (args.length > 0) {
             // Optional parity check against the original 77-packet reference capture.
             testPacketExtraction(args[0], 77, 16, 2, 4);

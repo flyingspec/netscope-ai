@@ -16,6 +16,7 @@ public class PacketJob {
     private final int payloadOffset;
     private final int payloadLength;
     private final int tcpFlags;
+    private long originalLength;
     private final long tsSec;
     private final long tsUsec;
 
@@ -26,6 +27,7 @@ public class PacketJob {
         this.packetId = packetId;
         this.tuple = tuple;
         this.data = data;
+        this.originalLength = data.length;
         this.ethOffset = ethOffset;
         this.ipOffset = ipOffset;
         this.transportOffset = transportOffset;
@@ -45,6 +47,7 @@ public class PacketJob {
     public int getPayloadOffset() { return payloadOffset; }
     public int getPayloadLength() { return payloadLength; }
     public int getTcpFlags() { return tcpFlags; }
+    public long getOriginalLength() { return originalLength; }
     public long getTsSec() { return tsSec; }
     public long getTsUsec() { return tsUsec; }
 
@@ -59,7 +62,7 @@ public class PacketJob {
                 parsed.getDestPort(),
                 parsed.getProtocol()
         );
-        return new PacketJob(
+        PacketJob job = new PacketJob(
                 packetId,
                 tuple,
                 raw.getData(),
@@ -72,5 +75,7 @@ public class PacketJob {
                 raw.getHeader().getTsSec(),
                 raw.getHeader().getTsUsec()
         );
+        job.originalLength = raw.getHeader().getOrigLen();
+        return job;
     }
 }

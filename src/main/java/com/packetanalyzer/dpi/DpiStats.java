@@ -1,5 +1,9 @@
 package com.packetanalyzer.dpi;
 
+import com.packetanalyzer.parser.PacketParser;
+import com.packetanalyzer.parser.ParsedPacket;
+import com.packetanalyzer.pcap.RawPacket;
+
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -7,6 +11,10 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 public class DpiStats {
     public final AtomicLong totalPackets = new AtomicLong(0);
+    public final AtomicLong parsedPackets = new AtomicLong();
+    public final AtomicLong skippedPackets = new AtomicLong();
+    public final AtomicLong erroredPackets = new AtomicLong();
+    public final AtomicLong recordReadErrors = new AtomicLong();
     public final AtomicLong totalBytes = new AtomicLong(0);
     public final AtomicLong forwardedPackets = new AtomicLong(0);
     public final AtomicLong droppedPackets = new AtomicLong(0);
@@ -14,4 +22,48 @@ public class DpiStats {
     public final AtomicLong udpPackets = new AtomicLong(0);
     public final AtomicLong otherPackets = new AtomicLong(0);
     public final AtomicLong activeConnections = new AtomicLong(0);
+
+    /** Account for a complete record before deciding if it can enter the DPI workers. */
+    public ParsedPacket parseForFiltering(RawPacket raw, boolean ethernet) {
+        totalPackets.incrementAndGet();
+        totalBytes.addAndGet(raw.getData().length);
+        if (!ethernet) {
+            skippedPackets.incrementAndGet();
+            return null;
+        }
+        ParsedPacket packet = PacketParser.parse(raw);
+        if (packet == null) {
+            erroredPackets.incrementAndGet();
+            return null;
+        }
+        parsedPackets.incrementAndGet();
+        if (packet.isHasTcp()) {
+            tcpPackets.incrementAndGet();
+        } else if (packet.isHasUdp()) {
+            udpPackets.incrementAndGet();
+        } else {
+            otherPackets.incrementAndGet();
+            skippedPackets.incrementAndGet();
+            return null;
+        }
+        return packet;
+    }
+
+    /** Verify the final counters after all workers have joined. */
+    public boolean allRecordsAccountedFor() {
+        long outcomes = forwardedPackets.get() + droppedPackets.get() + skippedPackets.get() + erroredPackets.get();
+        if (outcomes != totalPackets.get()) {
+            System.err.println("Packet accounting mismatch: " + totalPackets.get() + " read, " + outcomes + " outcomes");
+            return false;
+        }
+        return recordReadErrors.get() == 0;
+    }
+
+    public String inputReport() {
+        return "  Read: " + totalPackets.get() + "\n"
+                + "  Parsed: " + parsedPackets.get() + "\n"
+                + "  Skipped: " + skippedPackets.get() + "\n"
+                + "  Errored: " + erroredPackets.get() + "\n"
+                + "  Record read errors: " + recordReadErrors.get() + "\n";
+    }
 }

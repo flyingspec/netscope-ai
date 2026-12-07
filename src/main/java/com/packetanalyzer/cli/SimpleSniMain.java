@@ -34,7 +34,7 @@ public final class SimpleSniMain {
             RawPacket raw;
             while ((raw = reader.readNextPacket()) != null) {
                 count++;
-                ParsedPacket parsed = PacketParser.parse(raw);
+                ParsedPacket parsed = reader.isEthernet() ? PacketParser.parse(raw) : null;
                 if (parsed == null || !parsed.isHasIp()) {
                     continue;
                 }
@@ -56,6 +56,9 @@ public final class SimpleSniMain {
 
             System.out.println("\nTotal packets: " + count);
             System.out.println("SNI extracted: " + tlsCount);
+        } catch (java.io.UncheckedIOException e) {
+            System.err.println(e.getMessage());
+            System.exit(1);
         }
     }
 }

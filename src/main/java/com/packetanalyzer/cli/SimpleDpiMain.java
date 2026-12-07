@@ -1,12 +1,13 @@
 package com.packetanalyzer.cli;
 
 import com.packetanalyzer.dpi.AppType;
+import com.packetanalyzer.dpi.DpiStats;
 import com.packetanalyzer.dpi.FiveTuple;
 import com.packetanalyzer.dpi.HttpHostExtractor;
 import com.packetanalyzer.dpi.RuleManager;
 import com.packetanalyzer.dpi.SniExtractor;
-import com.packetanalyzer.parser.PacketParser;
 import com.packetanalyzer.parser.ParsedPacket;
+import com.packetanalyzer.pcap.FilteredCapture;
 import com.packetanalyzer.pcap.PcapReader;
 import com.packetanalyzer.pcap.PcapWriter;
 import com.packetanalyzer.pcap.RawPacket;
@@ -74,31 +75,23 @@ public final class SimpleDpiMain {
         System.out.println("║                    DPI ENGINE v1.0                           ║");
         System.out.println("╚══════════════════════════════════════════════════════════════╝\n");
 
+        boolean ok = FilteredCapture.process(inputFile, outputFile, (reader, writer) -> filter(reader, writer, rules));
+        if (!ok) System.exit(1);
+        System.out.println("\nOutput written to: " + outputFile);
+    }
+
+    private static boolean filter(PcapReader reader, PcapWriter writer, RuleManager rules) {
         Map<FiveTuple, Flow> flows = new LinkedHashMap<>();
-        long totalPackets = 0;
-        long forwarded = 0;
-        long dropped = 0;
+        DpiStats stats = new DpiStats();
         Map<AppType, Long> appStats = new EnumMap<>(AppType.class);
 
-        try (PcapReader reader = new PcapReader();
-             PcapWriter writer = new PcapWriter()) {
-            if (!reader.open(inputFile)) {
-                System.exit(1);
-            }
-            if (!writer.open(outputFile)) {
-                System.err.println("Error: Cannot open output file");
-                System.exit(1);
-            }
-
-            writer.writeGlobalHeader(reader.getGlobalHeader());
+        try {
             System.out.println("[DPI] Processing packets...");
 
             RawPacket raw;
             while ((raw = reader.readNextPacket()) != null) {
-                totalPackets++;
-                ParsedPacket parsed = PacketParser.parse(raw);
-                if (parsed == null || !parsed.isHasIp()
-                        || (!parsed.isHasTcp() && !parsed.isHasUdp())) {
+                ParsedPacket parsed = stats.parseForFiltering(raw, reader.isEthernet());
+                if (parsed == null) {
                     continue;
                 }
 
@@ -164,20 +157,28 @@ public final class SimpleDpiMain {
                 appStats.merge(flow.appType, 1L, Long::sum);
 
                 if (flow.blocked) {
-                    dropped++;
+                    stats.droppedPackets.incrementAndGet();
                 } else {
-                    forwarded++;
-                    writer.writePacket(raw.getHeader().getTsSec(), raw.getHeader().getTsUsec(), raw.getData());
+                    if (writer.writePacket(raw.getHeader().getTsSec(), raw.getHeader().getTsUsec(),
+                            raw.getData(), raw.getHeader().getOrigLen())) {
+                        stats.forwardedPackets.incrementAndGet();
+                    } else {
+                        stats.erroredPackets.incrementAndGet();
+                    }
                 }
             }
+        } catch (java.io.UncheckedIOException e) {
+            stats.recordReadErrors.incrementAndGet();
+            System.err.println(e.getMessage());
         }
 
-        printReport(totalPackets, forwarded, dropped, flows, appStats, outputFile);
+        System.out.print(stats.inputReport());
+        printReport(stats.totalPackets.get(), stats.forwardedPackets.get(), stats.droppedPackets.get(), flows, appStats);
+        return stats.allRecordsAccountedFor();
     }
 
     private static void printReport(long totalPackets, long forwarded, long dropped,
-                                    Map<FiveTuple, Flow> flows, Map<AppType, Long> appStats,
-                                    String outputFile) {
+                                    Map<FiveTuple, Flow> flows, Map<AppType, Long> appStats) {
         System.out.println();
         System.out.println("╔══════════════════════════════════════════════════════════════╗");
         System.out.println("║                      PROCESSING REPORT                       ║");
@@ -213,7 +214,6 @@ public final class SimpleDpiMain {
             System.out.println("  - " + entry.getKey() + " -> " + entry.getValue().getDisplayName());
         }
 
-        System.out.println("\nOutput written to: " + outputFile);
     }
 
     private static void printUsage() {

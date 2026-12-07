@@ -83,9 +83,6 @@ public class FastPathProcessor {
         while (running.get() || !inputQueue.empty()) {
             Optional<PacketJob> jobOpt = inputQueue.popWithTimeout(100);
             if (jobOpt.isEmpty()) {
-                if (!running.get()) {
-                    break;
-                }
                 connTracker.cleanupStale(Duration.ofSeconds(300));
                 continue;
             }

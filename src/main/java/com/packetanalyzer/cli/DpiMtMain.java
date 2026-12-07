@@ -1,18 +1,20 @@
 package com.packetanalyzer.cli;
 
 import com.packetanalyzer.dpi.AppType;
+import com.packetanalyzer.dpi.DpiStats;
 import com.packetanalyzer.dpi.FiveTuple;
 import com.packetanalyzer.dpi.HttpHostExtractor;
 import com.packetanalyzer.dpi.PacketJob;
 import com.packetanalyzer.dpi.RuleManager;
 import com.packetanalyzer.dpi.SniExtractor;
 import com.packetanalyzer.dpi.ThreadSafeQueue;
-import com.packetanalyzer.parser.PacketParser;
 import com.packetanalyzer.parser.ParsedPacket;
+import com.packetanalyzer.pcap.FilteredCapture;
 import com.packetanalyzer.pcap.PcapReader;
 import com.packetanalyzer.pcap.PcapWriter;
 import com.packetanalyzer.pcap.RawPacket;
 
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.HashMap;
@@ -35,14 +37,7 @@ public final class DpiMtMain {
         boolean classified = false;
     }
 
-    private static final class MtStats {
-        final AtomicLong totalPackets = new AtomicLong(0);
-        final AtomicLong totalBytes = new AtomicLong(0);
-        final AtomicLong forwarded = new AtomicLong(0);
-        final AtomicLong dropped = new AtomicLong(0);
-        final AtomicLong tcpPackets = new AtomicLong(0);
-        final AtomicLong udpPackets = new AtomicLong(0);
-
+    private static final class MtStats extends DpiStats {
         final Object appLock = new Object();
         final Map<AppType, Long> appCounts = new EnumMap<>(AppType.class);
         final Map<String, AppType> detectedSnis = new HashMap<>();
@@ -96,7 +91,6 @@ public final class DpiMtMain {
             while (running.get() || !inputQueue.empty()) {
                 Optional<PacketJob> pktOpt = inputQueue.popWithTimeout(100);
                 if (pktOpt.isEmpty()) {
-                    if (!running.get()) break;
                     continue;
                 }
 
@@ -117,9 +111,8 @@ public final class DpiMtMain {
                 stats.recordApp(flow.appType, flow.sni);
 
                 if (flow.blocked) {
-                    stats.dropped.incrementAndGet();
+                    stats.droppedPackets.incrementAndGet();
                 } else {
-                    stats.forwarded.incrementAndGet();
                     outputQueue.push(pkt);
                 }
             }
@@ -197,7 +190,6 @@ public final class DpiMtMain {
             while (running.get() || !inputQueue.empty()) {
                 Optional<PacketJob> pktOpt = inputQueue.popWithTimeout(100);
                 if (pktOpt.isEmpty()) {
-                    if (!running.get()) break;
                     continue;
                 }
                 PacketJob pkt = pktOpt.get();
@@ -236,106 +228,57 @@ public final class DpiMtMain {
     }
 
     public boolean process(String inputFile, String outputFile) {
-        try (PcapReader reader = new PcapReader();
-             PcapWriter writer = new PcapWriter()) {
-            if (!reader.open(inputFile)) {
-                return false;
-            }
-            if (!writer.open(outputFile)) {
-                System.err.println("Cannot open output file");
-                return false;
-            }
+        return FilteredCapture.process(inputFile, outputFile, this::filter);
+    }
 
-            writer.writeGlobalHeader(reader.getGlobalHeader());
+    private boolean filter(PcapReader reader, PcapWriter writer) {
+        for (FastPathWorker fp : fps) fp.start();
+        for (LoadBalancerWorker lb : lbs) lb.start();
 
-            for (FastPathWorker fp : fps) fp.start();
-            for (LoadBalancerWorker lb : lbs) lb.start();
-
-            AtomicBoolean outputRunning = new AtomicBoolean(true);
-            Thread outputThread = new Thread(() -> {
-                while (outputRunning.get() || !outputQueue.empty()) {
-                    Optional<PacketJob> pktOpt = outputQueue.popWithTimeout(50);
-                    if (pktOpt.isPresent()) {
-                        PacketJob job = pktOpt.get();
-                        writer.writePacket(job.getTsSec(), job.getTsUsec(), job.getData());
-                    }
+        Thread outputThread = new Thread(() -> {
+            Optional<PacketJob> next;
+            while ((next = outputQueue.pop()).isPresent()) {
+                PacketJob job = next.get();
+                if (writer.writePacket(job.getTsSec(), job.getTsUsec(), job.getData(), job.getOriginalLength())) {
+                    stats.forwardedPackets.incrementAndGet();
+                } else {
+                    stats.erroredPackets.incrementAndGet();
                 }
-            }, "DPI-MT-Output");
-            outputThread.start();
+            }
+        }, "DPI-MT-Output");
+        outputThread.start();
 
+        try {
             System.out.println("[Reader] Processing packets...");
             long pktId = 0;
             RawPacket raw;
             while ((raw = reader.readNextPacket()) != null) {
-                ParsedPacket parsed = PacketParser.parse(raw);
-                if (parsed == null || !parsed.isHasIp()
-                        || (!parsed.isHasTcp() && !parsed.isHasUdp())) {
+                ParsedPacket parsed = stats.parseForFiltering(raw, reader.isEthernet());
+                if (parsed == null) {
                     continue;
                 }
-
                 PacketJob pkt = PacketJob.fromParsed(raw, parsed, pktId++);
-
-                stats.totalPackets.incrementAndGet();
-                stats.totalBytes.addAndGet(pkt.getData().length);
-                if (parsed.isHasTcp()) {
-                    stats.tcpPackets.incrementAndGet();
-                } else if (parsed.isHasUdp()) {
-                    stats.udpPackets.incrementAndGet();
-                }
-
                 int lbIdx = Math.floorMod(pkt.getTuple().hashCode(), lbs.size());
                 lbs.get(lbIdx).queue().push(pkt);
             }
 
-            System.out.println("[Reader] Done reading " + pktId + " packets");
-
-            // Drain LB and FP queues cleanly before shutting down
-            drainQueues();
-
-            for (LoadBalancerWorker lb : lbs) lb.stop();
-            for (FastPathWorker fp : fps) fp.stop();
-
-            outputRunning.set(false);
-            outputQueue.shutdown();
-            try {
-                outputThread.join();
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
+            System.out.println("[Reader] Done reading " + stats.totalPackets.get() + " packets");
+        } catch (UncheckedIOException e) {
+            stats.recordReadErrors.incrementAndGet();
+            System.err.println(e.getMessage());
         }
 
+        for (LoadBalancerWorker lb : lbs) lb.stop();
+        for (FastPathWorker fp : fps) fp.stop();
+
+        outputQueue.shutdown();
+        try {
+            outputThread.join();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
         printReport();
-        return true;
-    }
-
-    private void drainQueues() {
-        long deadline = System.currentTimeMillis() + 5_000;
-        while (System.currentTimeMillis() < deadline) {
-            boolean allEmpty = true;
-            for (LoadBalancerWorker lb : lbs) {
-                if (!lb.queue().empty()) {
-                    allEmpty = false;
-                    break;
-                }
-            }
-            if (allEmpty) {
-                for (FastPathWorker fp : fps) {
-                    if (!fp.queue().empty()) {
-                        allEmpty = false;
-                        break;
-                    }
-                }
-            }
-            if (allEmpty && outputQueue.empty()) {
-                break;
-            }
-            try {
-                Thread.sleep(20);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                break;
-            }
-        }
+        return stats.allRecordsAccountedFor();
     }
 
     private void printReport() {
@@ -344,12 +287,13 @@ public final class DpiMtMain {
         System.out.println("║                      PROCESSING REPORT                       ║");
         System.out.println("╠══════════════════════════════════════════════════════════════╣");
         System.out.printf("║ Total Packets:      %12d                             ║%n", stats.totalPackets.get());
+        System.out.print(stats.inputReport());
         System.out.printf("║ Total Bytes:        %12d                             ║%n", stats.totalBytes.get());
         System.out.printf("║ TCP Packets:        %12d                             ║%n", stats.tcpPackets.get());
         System.out.printf("║ UDP Packets:        %12d                             ║%n", stats.udpPackets.get());
         System.out.println("╠══════════════════════════════════════════════════════════════╣");
-        System.out.printf("║ Forwarded:          %12d                             ║%n", stats.forwarded.get());
-        System.out.printf("║ Dropped:            %12d                             ║%n", stats.dropped.get());
+        System.out.printf("║ Forwarded:          %12d                             ║%n", stats.forwardedPackets.get());
+        System.out.printf("║ Dropped:            %12d                             ║%n", stats.droppedPackets.get());
 
         System.out.println("╠══════════════════════════════════════════════════════════════╣");
         System.out.println("║ THREAD STATISTICS                                            ║");
@@ -389,58 +333,25 @@ public final class DpiMtMain {
     }
 
     public static void main(String[] args) {
-        if (args.length < 2) {
+        if (DpiArguments.help(args)) {
             printUsage();
+            return;
+        }
+        DpiArguments options;
+        try {
+            options = DpiArguments.parse(args, false);
+        } catch (IllegalArgumentException e) {
+            System.err.println(e.getMessage());
+            printUsage();
+            System.exit(2);
+            return;
+        }
+        DpiMtMain engine = new DpiMtMain(options.config.getNumLoadBalancers(), options.config.getFpsPerLb());
+        if (!options.applyRules(engine.rules) || !engine.process(args[0], args[1])) {
+            System.err.println("Failed to process file");
             System.exit(1);
         }
-
-        String input = args[0];
-        String output = args[1];
-
-        int numLbs = 2;
-        int fpsPerLb = 2;
-        List<String> blockIps = new ArrayList<>();
-        List<String> blockApps = new ArrayList<>();
-        List<String> blockDomains = new ArrayList<>();
-        String rulesFile = "";
-
-        for (int i = 2; i < args.length; i++) {
-            String arg = args[i];
-            if ("--block-ip".equals(arg) && i + 1 < args.length) {
-                blockIps.add(args[++i]);
-            } else if ("--block-app".equals(arg) && i + 1 < args.length) {
-                blockApps.add(args[++i]);
-            } else if ("--block-domain".equals(arg) && i + 1 < args.length) {
-                blockDomains.add(args[++i]);
-            } else if ("--rules".equals(arg) && i + 1 < args.length) {
-                rulesFile = args[++i];
-            } else if ("--lbs".equals(arg) && i + 1 < args.length) {
-                numLbs = Integer.parseInt(args[++i]);
-            } else if ("--fps".equals(arg) && i + 1 < args.length) {
-                fpsPerLb = Integer.parseInt(args[++i]);
-            } else if ("--help".equals(arg) || "-h".equals(arg)) {
-                printUsage();
-                return;
-            }
-        }
-
-        DpiMtMain engine = new DpiMtMain(numLbs, fpsPerLb);
-        if (!rulesFile.isEmpty()) {
-            engine.rules.loadRules(rulesFile);
-        }
-        for (String ip : blockIps) engine.rules.blockIP(ip);
-        for (String app : blockApps) {
-            AppType.fromString(app).ifPresentOrElse(
-                    engine.rules::blockApp,
-                    () -> System.err.println("[Rules] Unknown app: " + app)
-            );
-        }
-        for (String dom : blockDomains) engine.rules.blockDomain(dom);
-
-        if (!engine.process(input, output)) {
-            System.exit(1);
-        }
-        System.out.println("\nOutput written to: " + output);
+        System.out.println("Output written to: " + args[1]);
     }
 
     private static void printUsage() {

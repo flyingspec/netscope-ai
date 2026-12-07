@@ -43,7 +43,7 @@ public final class PacketParser {
      * Parses a raw captured packet. Returns null if the packet is malformed or truncated.
      */
     public static ParsedPacket parse(RawPacket raw) {
-        if (raw == null || raw.getData() == null) {
+        if (raw == null || raw.getHeader() == null || raw.getData() == null) {
             return null;
         }
         byte[] data = raw.getData();
@@ -66,17 +66,44 @@ public final class PacketParser {
                 return null;
             }
 
+            int ipStart = parsed.getIpHeaderOffset();
+            int ipEnd = ipStart + IpUtils.readUint16BE(data, ipStart + 2);
+            // A snapshot may end partway through a valid on-wire datagram.
+            if (ipEnd < offset || (ipEnd > len && ipEnd > raw.getHeader().getOrigLen())) {
+                return null;
+            }
+            len = Math.min(len, ipEnd);
+            int fragment = IpUtils.readUint16BE(data, ipStart + 6) & 0x3fff;
             parsed.setTransportHeaderOffset(offset);
+            if (fragment != 0) {
+                // Reassembly is required before transport inspection.
+                parsed.setPayloadOffset(offset);
+                parsed.setPayloadLength(len - offset);
+                return parsed;
+            }
             if (parsed.getProtocol() == Protocol.TCP) {
                 offset = parseTCP(data, len, parsed, offset);
                 if (offset < 0) {
                     return null;
                 }
             } else if (parsed.getProtocol() == Protocol.UDP) {
+                int udpStart = offset;
                 offset = parseUDP(data, len, parsed, offset);
                 if (offset < 0) {
                     return null;
                 }
+                int udpLength = IpUtils.readUint16BE(data, udpStart + 4);
+                if (udpLength < UDP_HEADER_LEN || udpStart + udpLength > ipEnd) {
+                    return null;
+                }
+                len = Math.min(len, udpStart + udpLength);
+            } else if (parsed.getProtocol() == Protocol.ICMP) {
+                if (len - offset < 8) {
+                    return null;
+                }
+                parsed.setIcmpType(data[offset] & 0xff);
+                parsed.setIcmpCode(data[offset + 1] & 0xff);
+                offset += 8;
             }
         }
 

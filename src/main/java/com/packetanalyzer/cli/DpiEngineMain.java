@@ -2,9 +2,6 @@ package com.packetanalyzer.cli;
 
 import com.packetanalyzer.dpi.DpiEngine;
 
-import java.util.ArrayList;
-import java.util.List;
-
 /**
  * Modular multi-threaded DPI Engine CLI supporting rules persistence and verbose mode.
  * Mirrors the original C++ {@code main_dpi.cpp}.
@@ -14,63 +11,26 @@ public final class DpiEngineMain {
     private DpiEngineMain() {}
 
     public static void main(String[] args) {
-        if (args.length < 2) {
+        if (DpiArguments.help(args)) {
             printUsage();
-            System.exit(1);
+            return;
         }
-
-        String inputFile = args[0];
-        String outputFile = args[1];
-
-        DpiEngine.Config config = new DpiEngine.Config();
-        List<String> blockIps = new ArrayList<>();
-        List<String> blockApps = new ArrayList<>();
-        List<String> blockDomains = new ArrayList<>();
-        String rulesFile = "";
-
-        for (int i = 2; i < args.length; i++) {
-            String arg = args[i];
-            if ("--block-ip".equals(arg) && i + 1 < args.length) {
-                blockIps.add(args[++i]);
-            } else if ("--block-app".equals(arg) && i + 1 < args.length) {
-                blockApps.add(args[++i]);
-            } else if ("--block-domain".equals(arg) && i + 1 < args.length) {
-                blockDomains.add(args[++i]);
-            } else if ("--rules".equals(arg) && i + 1 < args.length) {
-                rulesFile = args[++i];
-            } else if ("--lbs".equals(arg) && i + 1 < args.length) {
-                config.setNumLoadBalancers(Integer.parseInt(args[++i]));
-            } else if ("--fps".equals(arg) && i + 1 < args.length) {
-                config.setFpsPerLb(Integer.parseInt(args[++i]));
-            } else if ("--verbose".equals(arg)) {
-                config.setVerbose(true);
-            } else if ("--help".equals(arg) || "-h".equals(arg)) {
-                printUsage();
-                return;
-            }
+        DpiArguments options;
+        try {
+            options = DpiArguments.parse(args, true);
+        } catch (IllegalArgumentException e) {
+            System.err.println(e.getMessage());
+            printUsage();
+            System.exit(2);
+            return;
         }
-
-        DpiEngine engine = new DpiEngine(config);
-        if (!engine.initialize()) {
-            System.err.println("Failed to initialize DPI engine");
-            System.exit(1);
-        }
-
-        if (!rulesFile.isEmpty()) {
-            engine.loadRules(rulesFile);
-        }
-
-        for (String ip : blockIps) engine.blockIP(ip);
-        for (String app : blockApps) engine.blockApp(app);
-        for (String domain : blockDomains) engine.blockDomain(domain);
-
-        if (!engine.processFile(inputFile, outputFile)) {
+        DpiEngine engine = new DpiEngine(options.config);
+        if (!engine.initialize() || !options.applyRules(engine.getRuleManager())
+                || !engine.processFile(args[0], args[1])) {
             System.err.println("Failed to process file");
             System.exit(1);
         }
-
-        System.out.println("\nProcessing complete!");
-        System.out.println("Output written to: " + outputFile);
+        System.out.println("Output written to: " + args[1]);
     }
 
     private static void printUsage() {

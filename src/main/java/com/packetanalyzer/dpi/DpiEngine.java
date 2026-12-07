@@ -1,12 +1,12 @@
 package com.packetanalyzer.dpi;
 
-import com.packetanalyzer.parser.PacketParser;
 import com.packetanalyzer.parser.ParsedPacket;
-import com.packetanalyzer.pcap.PcapGlobalHeader;
+import com.packetanalyzer.pcap.FilteredCapture;
 import com.packetanalyzer.pcap.PcapReader;
 import com.packetanalyzer.pcap.PcapWriter;
 import com.packetanalyzer.pcap.RawPacket;
 
+import java.io.UncheckedIOException;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -48,7 +48,7 @@ public class DpiEngine {
     private final ThreadSafeQueue<PacketJob> outputQueue;
     private Thread outputThread;
     private Thread readerThread;
-    private final PcapWriter pcapWriter = new PcapWriter();
+    private PcapWriter pcapWriter = new PcapWriter();
 
     private final DpiStats stats = new DpiStats();
     private final AtomicBoolean running = new AtomicBoolean(false);
@@ -140,27 +140,7 @@ public class DpiEngine {
             }
         }
 
-        // Wait for LB, FP, and output queues to drain cleanly
-        long deadline = System.currentTimeMillis() + 5_000;
-        while (System.currentTimeMillis() < deadline) {
-            boolean lbDone = lbManager == null || lbManager.allQueuesEmpty();
-            boolean fpDone = fpManager == null || fpManager.allQueuesEmpty();
-            boolean outDone = outputQueue.empty();
-            if (lbDone && fpDone && outDone) {
-                break;
-            }
-            try {
-                Thread.sleep(20);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                break;
-            }
-        }
-        try {
-            Thread.sleep(100);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
+        stop();
         processingComplete.set(true);
     }
 
@@ -172,73 +152,49 @@ public class DpiEngine {
             return false;
         }
 
-        if (!pcapWriter.open(outputFile)) {
-            System.err.println("[DPIEngine] Error: Cannot open output file");
-            return false;
-        }
-
-        start();
-
-        readerThread = new Thread(() -> readerThreadFunc(inputFile), "DPI-Reader");
-        readerThread.start();
-
-        waitForCompletion();
-        stop();
-        pcapWriter.close();
-
-        System.out.print(generateReport());
-        System.out.print(fpManager.generateClassificationReport());
-
-        return true;
+        return FilteredCapture.process(inputFile, outputFile, (reader, writer) -> {
+            pcapWriter = writer;
+            start();
+            readerThread = new Thread(() -> readerThreadFunc(reader), "DPI-Reader");
+            readerThread.start();
+            waitForCompletion();
+            System.out.print(generateReport());
+            System.out.print(fpManager.generateClassificationReport());
+            return stats.allRecordsAccountedFor();
+        });
     }
 
-    private void readerThreadFunc(String inputFile) {
-        try (PcapReader reader = new PcapReader()) {
-            if (!reader.open(inputFile)) {
-                System.err.println("[Reader] Error: Cannot open input file");
-                return;
-            }
-
-            writeOutputHeader(reader.getGlobalHeader());
-
+    private void readerThreadFunc(PcapReader reader) {
+        try {
             long packetId = 0;
             System.out.println("[Reader] Starting packet processing...");
 
             RawPacket raw;
             while ((raw = reader.readNextPacket()) != null) {
-                ParsedPacket parsed = PacketParser.parse(raw);
+                ParsedPacket parsed = stats.parseForFiltering(raw, reader.isEthernet());
                 if (parsed == null) {
                     continue;
                 }
-                if (!parsed.isHasIp() || (!parsed.isHasTcp() && !parsed.isHasUdp())) {
-                    continue;
-                }
-
                 PacketJob job = PacketJob.fromParsed(raw, parsed, packetId++);
-
-                stats.totalPackets.incrementAndGet();
-                stats.totalBytes.addAndGet(raw.getData().length);
-                if (parsed.isHasTcp()) {
-                    stats.tcpPackets.incrementAndGet();
-                } else if (parsed.isHasUdp()) {
-                    stats.udpPackets.incrementAndGet();
-                }
-
                 LoadBalancer lb = lbManager.getLBForPacket(job.getTuple());
                 lb.getInputQueue().push(job);
             }
 
-            System.out.println("[Reader] Finished reading " + packetId + " packets");
+            System.out.println("[Reader] Finished reading " + stats.totalPackets.get() + " packets");
+        } catch (UncheckedIOException e) {
+            stats.recordReadErrors.incrementAndGet();
+            System.err.println(e.getMessage());
         }
     }
 
     private void outputThreadFunc() {
-        while (running.get() || !outputQueue.empty()) {
-            Optional<PacketJob> jobOpt = outputQueue.popWithTimeout(100);
-            if (jobOpt.isPresent()) {
-                writeOutputPacket(jobOpt.get());
-            } else if (!running.get()) {
-                break;
+        Optional<PacketJob> next;
+        while ((next = outputQueue.pop()).isPresent()) {
+            PacketJob job = next.get();
+            if (pcapWriter.writePacket(job.getTsSec(), job.getTsUsec(), job.getData(), job.getOriginalLength())) {
+                stats.forwardedPackets.incrementAndGet();
+            } else {
+                stats.erroredPackets.incrementAndGet();
             }
         }
     }
@@ -248,16 +204,7 @@ public class DpiEngine {
             stats.droppedPackets.incrementAndGet();
             return;
         }
-        stats.forwardedPackets.incrementAndGet();
         outputQueue.push(job);
-    }
-
-    private boolean writeOutputHeader(PcapGlobalHeader header) {
-        return pcapWriter.writeGlobalHeader(header);
-    }
-
-    private void writeOutputPacket(PacketJob job) {
-        pcapWriter.writePacket(job.getTsSec(), job.getTsUsec(), job.getData());
     }
 
     // ========== Rule Management API ==========
@@ -316,6 +263,7 @@ public class DpiEngine {
         sb.append("╠══════════════════════════════════════════════════════════════╣\n");
         sb.append("║ PACKET STATISTICS                                            ║\n");
         sb.append(String.format("║   Total Packets:      %12d                           ║%n", stats.totalPackets.get()));
+        sb.append(stats.inputReport());
         sb.append(String.format("║   Total Bytes:        %12d                           ║%n", stats.totalBytes.get()));
         sb.append(String.format("║   TCP Packets:        %12d                           ║%n", stats.tcpPackets.get()));
         sb.append(String.format("║   UDP Packets:        %12d                           ║%n", stats.udpPackets.get()));

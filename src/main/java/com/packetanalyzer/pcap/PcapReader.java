@@ -5,6 +5,7 @@ import java.io.EOFException;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
@@ -23,6 +24,7 @@ public class PcapReader implements AutoCloseable {
      */
     public boolean open(String filename) {
         close();
+        globalHeader = null;
 
         try {
             inputStream = new BufferedInputStream(new FileInputStream(filename));
@@ -56,6 +58,10 @@ public class PcapReader implements AutoCloseable {
             long snaplen = buf.getInt() & 0xFFFFFFFFL;
             long network = buf.getInt() & 0xFFFFFFFFL;
 
+            if (versionMajor != 2 || versionMinor != 4 || snaplen == 0) {
+                throw new IOException("Unsupported PCAP version or invalid snapshot length");
+            }
+
             globalHeader = new PcapGlobalHeader(
                     PcapGlobalHeader.MAGIC_NATIVE,
                     versionMajor, versionMinor, thiszone, sigfigs, snaplen, network
@@ -74,11 +80,12 @@ public class PcapReader implements AutoCloseable {
     }
 
     /**
-     * Reads the next packet from the PCAP stream. Returns null on EOF or error.
+     * Reads the next packet from the PCAP stream. Returns null only at a clean record boundary at EOF.
+     * @throws UncheckedIOException if the file ends within a record or a record is invalid
      */
     public RawPacket readNextPacket() {
         if (inputStream == null) {
-            return null;
+            throw new IllegalStateException("PCAP reader is closed");
         }
 
         try {
@@ -93,22 +100,23 @@ public class PcapReader implements AutoCloseable {
             long inclLen = buf.getInt() & 0xFFFFFFFFL;
             long origLen = buf.getInt() & 0xFFFFFFFFL;
 
-            if (inclLen > globalHeader.getSnaplen() || inclLen > 65535) {
-                System.err.println("Error: Invalid packet length: " + inclLen);
-                return null;
+            if (inclLen > globalHeader.getSnaplen() || inclLen > 65535 || inclLen > origLen) {
+                throw new IOException("Invalid captured length " + inclLen + " (original " + origLen + ")");
+            }
+            if (tsUsec >= 1_000_000) {
+                throw new IOException("Invalid microsecond timestamp " + tsUsec);
             }
 
             byte[] data = readExact((int) inclLen);
             if (data == null) {
-                System.err.println("Error: Could not read packet data");
-                return null;
+                throw new EOFException("Missing captured packet data");
             }
 
             PcapPacketHeader pktHeader = new PcapPacketHeader(tsSec, tsUsec, inclLen, origLen);
             return new RawPacket(pktHeader, data);
         } catch (IOException e) {
-            System.err.println("Error reading packet: " + e.getMessage());
-            return null;
+            close();
+            throw new UncheckedIOException("Error reading PCAP record: " + e.getMessage(), e);
         }
     }
 
@@ -146,6 +154,10 @@ public class PcapReader implements AutoCloseable {
 
     public PcapGlobalHeader getGlobalHeader() {
         return globalHeader;
+    }
+
+    public boolean isEthernet() {
+        return (globalHeader.getNetwork() & 0xffff) == 1;
     }
 
     public boolean isOpen() {
