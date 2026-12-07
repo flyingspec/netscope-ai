@@ -58,6 +58,7 @@ public final class PacketAnalyzerTestSuite {
         testPacketExtraction(fixture, 4, 2, 1, 1);
         testOfflineDomainFilter(fixture);
         OfflineHardeningTests.run(Path.of(fixture));
+        BidirectionalFlowTests.run(args.length > 0 ? Path.of(args[0]) : null);
         if (args.length > 0) {
             // Optional parity check against the original 77-packet reference capture.
             testPacketExtraction(args[0], 77, 16, 2, 4);

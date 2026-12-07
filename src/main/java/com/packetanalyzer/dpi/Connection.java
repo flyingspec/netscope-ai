@@ -5,34 +5,33 @@ import java.time.Instant;
 /**
  * Flow entry tracked per connection in a Fast Path processor.
  */
-public class Connection {
-    private final FiveTuple tuple;
+public class Connection extends FlowCounters {
     private ConnectionState state = ConnectionState.NEW;
     private AppType appType = AppType.UNKNOWN;
     private String sni = "";
-
-    private long packetsIn = 0;
-    private long packetsOut = 0;
-    private long bytesIn = 0;
-    private long bytesOut = 0;
 
     private Instant firstSeen;
     private Instant lastSeen;
 
     private PacketAction action = PacketAction.FORWARD;
+    private boolean hadBlockedPacket;
 
     private boolean synSeen = false;
     private boolean synAckSeen = false;
     private boolean finSeen = false;
 
     public Connection(FiveTuple tuple) {
-        this.tuple = tuple;
+        super(tuple);
         Instant now = Instant.now();
         this.firstSeen = now;
         this.lastSeen = now;
     }
 
-    public FiveTuple getTuple() { return tuple; }
+    boolean markBlockedPacket() {
+        boolean firstBlock = !hadBlockedPacket;
+        hadBlockedPacket = true;
+        return firstBlock;
+    }
 
     public ConnectionState getState() { return state; }
     public void setState(ConnectionState state) { this.state = state; }
@@ -42,18 +41,6 @@ public class Connection {
 
     public String getSni() { return sni; }
     public void setSni(String sni) { this.sni = sni == null ? "" : sni; }
-
-    public long getPacketsIn() { return packetsIn; }
-    public void incrementPacketsIn() { this.packetsIn++; }
-
-    public long getPacketsOut() { return packetsOut; }
-    public void incrementPacketsOut() { this.packetsOut++; }
-
-    public long getBytesIn() { return bytesIn; }
-    public void addBytesIn(long bytes) { this.bytesIn += bytes; }
-
-    public long getBytesOut() { return bytesOut; }
-    public void addBytesOut(long bytes) { this.bytesOut += bytes; }
 
     public Instant getFirstSeen() { return firstSeen; }
     public void setFirstSeen(Instant firstSeen) { this.firstSeen = firstSeen; }

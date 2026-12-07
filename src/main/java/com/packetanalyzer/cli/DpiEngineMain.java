@@ -17,7 +17,7 @@ public final class DpiEngineMain {
         }
         DpiArguments options;
         try {
-            options = DpiArguments.parse(args, true);
+            options = DpiArguments.parse(args);
         } catch (IllegalArgumentException e) {
             System.err.println(e.getMessage());
             printUsage();
@@ -54,7 +54,7 @@ public final class DpiEngineMain {
                   --rules <file>         Load blocking rules from file
                   --lbs <n>              Number of load balancer threads (default: 2)
                   --fps <n>              FP threads per LB (default: 2)
-                  --verbose              Enable verbose output
+                  --verbose              Report worker and directional counts per flow
 
                 Supported Apps for Blocking:
                   Google, YouTube, Facebook, Instagram, Twitter/X, Netflix, Amazon,

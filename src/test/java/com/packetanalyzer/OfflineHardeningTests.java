@@ -248,12 +248,16 @@ final class OfflineHardeningTests {
         check(Arrays.equals(capture.array(), Files.readAllBytes(output)), "Persist every queued record");
     }
 
-    private static void count(String report, String field, int expected) {
+    static void count(String report, String field, int expected) {
         check(Pattern.compile(Pattern.quote(field + ":") + "\\h+" + expected + "\\b").matcher(report).find(),
                 "Expected " + field + " = " + expected + " in " + report);
     }
 
     private String runCli(int expectedExit, String cls, String... args) throws Exception {
+        return runCli(dir, expectedExit, cls, args);
+    }
+
+    static String runCli(Path dir, int expectedExit, String cls, String... args) throws Exception {
         List<String> command = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                 "-cp", System.getProperty("java.class.path"), "com.packetanalyzer.cli." + cls));
         command.addAll(List.of(args));

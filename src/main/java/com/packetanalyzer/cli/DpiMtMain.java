@@ -3,6 +3,7 @@ package com.packetanalyzer.cli;
 import com.packetanalyzer.dpi.AppType;
 import com.packetanalyzer.dpi.DpiStats;
 import com.packetanalyzer.dpi.FiveTuple;
+import com.packetanalyzer.dpi.FlowCounters;
 import com.packetanalyzer.dpi.HttpHostExtractor;
 import com.packetanalyzer.dpi.PacketJob;
 import com.packetanalyzer.dpi.RuleManager;
@@ -30,7 +31,11 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 public final class DpiMtMain {
 
-    private static final class FlowEntry {
+    private static final class FlowEntry extends FlowCounters {
+        FlowEntry(FiveTuple firstTuple) {
+            super(firstTuple);
+        }
+
         AppType appType = AppType.UNKNOWN;
         String sni = "";
         boolean blocked = false;
@@ -96,21 +101,26 @@ public final class DpiMtMain {
 
                 processed.incrementAndGet();
                 PacketJob pkt = pktOpt.get();
-                FlowEntry flow = flows.computeIfAbsent(pkt.getTuple(), k -> new FlowEntry());
+                FlowEntry flow = flows.computeIfAbsent(pkt.getFlowKey(), k -> new FlowEntry(pkt.getTuple()));
+                flow.recordPacket(pkt.getTuple(), pkt.getData().length);
 
                 if (!flow.classified) {
                     classifyFlow(pkt, flow);
                 }
 
-                if (!flow.blocked) {
-                    flow.blocked = rules.shouldBlock(
-                            pkt.getTuple().getSrcIp(), pkt.getTuple().getDstPort(), flow.appType, flow.sni
-                    ).isPresent();
+                boolean drop = flow.blocked;
+                if (!drop) {
+                    Optional<RuleManager.BlockReason> reason = rules.shouldBlock(
+                            pkt.getTuple().getSrcIp(), pkt.getTuple().getDstPort(), flow.appType, flow.sni);
+                    if (reason.isPresent()) {
+                        drop = true;
+                        flow.blocked = reason.get().appliesToConversation();
+                    }
                 }
 
                 stats.recordApp(flow.appType, flow.sni);
 
-                if (flow.blocked) {
+                if (drop) {
                     stats.droppedPackets.incrementAndGet();
                 } else {
                     outputQueue.push(pkt);
@@ -193,7 +203,7 @@ public final class DpiMtMain {
                     continue;
                 }
                 PacketJob pkt = pktOpt.get();
-                int mixed = Integer.rotateRight(pkt.getTuple().hashCode(), 16);
+                int mixed = Integer.rotateRight(pkt.getFlowKey().hashCode(), 16);
                 int fpIdx = Math.floorMod(mixed, fps.size());
                 fps.get(fpIdx).queue().push(pkt);
                 dispatched.incrementAndGet();
@@ -201,6 +211,7 @@ public final class DpiMtMain {
         }
     }
 
+    private final boolean verbose;
     private final RuleManager rules = new RuleManager();
     private final MtStats stats = new MtStats();
     private final ThreadSafeQueue<PacketJob> outputQueue = new ThreadSafeQueue<>(10_000);
@@ -208,6 +219,11 @@ public final class DpiMtMain {
     private final List<LoadBalancerWorker> lbs = new ArrayList<>();
 
     public DpiMtMain(int numLbs, int fpsPerLb) {
+        this(numLbs, fpsPerLb, false);
+    }
+
+    private DpiMtMain(int numLbs, int fpsPerLb, boolean verbose) {
+        this.verbose = verbose;
         int totalFps = numLbs * fpsPerLb;
         System.out.println();
         System.out.println("╔══════════════════════════════════════════════════════════════╗");
@@ -258,7 +274,7 @@ public final class DpiMtMain {
                     continue;
                 }
                 PacketJob pkt = PacketJob.fromParsed(raw, parsed, pktId++);
-                int lbIdx = Math.floorMod(pkt.getTuple().hashCode(), lbs.size());
+                int lbIdx = Math.floorMod(pkt.getFlowKey().hashCode(), lbs.size());
                 lbs.get(lbIdx).queue().push(pkt);
             }
 
@@ -277,7 +293,15 @@ public final class DpiMtMain {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
+        stats.activeConnections.set(fps.stream().mapToLong(fp -> fp.flows.size()).sum());
         printReport();
+        if (verbose) {
+            for (int i = 0; i < fps.size(); i++) {
+                for (FlowEntry flow : fps.get(i).flows.values()) {
+                    System.out.println(flow.report(i));
+                }
+            }
+        }
         return stats.allRecordsAccountedFor();
     }
 
@@ -288,6 +312,7 @@ public final class DpiMtMain {
         System.out.println("╠══════════════════════════════════════════════════════════════╣");
         System.out.printf("║ Total Packets:      %12d                             ║%n", stats.totalPackets.get());
         System.out.print(stats.inputReport());
+        System.out.println("  Active Connections: " + stats.activeConnections.get());
         System.out.printf("║ Total Bytes:        %12d                             ║%n", stats.totalBytes.get());
         System.out.printf("║ TCP Packets:        %12d                             ║%n", stats.tcpPackets.get());
         System.out.printf("║ UDP Packets:        %12d                             ║%n", stats.udpPackets.get());
@@ -339,14 +364,15 @@ public final class DpiMtMain {
         }
         DpiArguments options;
         try {
-            options = DpiArguments.parse(args, false);
+            options = DpiArguments.parse(args);
         } catch (IllegalArgumentException e) {
             System.err.println(e.getMessage());
             printUsage();
             System.exit(2);
             return;
         }
-        DpiMtMain engine = new DpiMtMain(options.config.getNumLoadBalancers(), options.config.getFpsPerLb());
+        DpiMtMain engine = new DpiMtMain(options.config.getNumLoadBalancers(), options.config.getFpsPerLb(),
+                options.config.isVerbose());
         if (!options.applyRules(engine.rules) || !engine.process(args[0], args[1])) {
             System.err.println("Failed to process file");
             System.exit(1);
@@ -366,6 +392,7 @@ public final class DpiMtMain {
                   --block-ip <ip>        Block source IP
                   --block-app <app>      Block application (YouTube, Facebook, etc.)
                   --block-domain <dom>   Block domain (substring or *.wildcard match)
+                  --verbose              Report worker and directional counts per flow
                   --rules <file>         Load blocking rules from file
                   --lbs <n>              Number of load balancer threads (default: 2)
                   --fps <n>              FP threads per LB (default: 2)

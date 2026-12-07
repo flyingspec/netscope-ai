@@ -31,6 +31,7 @@ public class RuleManager {
             this.detail = detail;
         }
 
+        public boolean appliesToConversation() { return type == Type.APP || type == Type.DOMAIN; }
         public Type getType() { return type; }
         public String getDetail() { return detail; }
     }

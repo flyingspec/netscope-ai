@@ -104,12 +104,12 @@ public class FastPathProcessor {
     }
 
     private PacketAction processPacket(PacketJob job) {
-        Connection conn = connTracker.getOrCreateConnection(job.getTuple());
+        Connection conn = connTracker.getOrCreateConnection(job.getTuple(), job.getFlowKey());
         if (conn == null) {
             return PacketAction.FORWARD;
         }
 
-        connTracker.updateConnection(conn, job.getData().length, true);
+        connTracker.updateConnection(conn, job.getData().length, conn.getTuple().equals(job.getTuple()));
 
         if (job.getTuple().getProtocol() == PacketParser.Protocol.TCP) {
             updateTcpState(conn, job.getTcpFlags());
@@ -229,7 +229,11 @@ public class FastPathProcessor {
                 case PORT -> "Port " + br.getDetail();
             };
             System.out.println("[FP" + fpId + "] BLOCKED packet: " + label);
-            connTracker.blockConnection(conn);
+            if (br.appliesToConversation()) {
+                connTracker.blockConnection(conn);
+            } else {
+                connTracker.recordBlockedPacket(conn);
+            }
             return PacketAction.DROP;
         }
         return PacketAction.FORWARD;

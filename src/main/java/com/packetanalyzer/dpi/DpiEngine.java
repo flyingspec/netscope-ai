@@ -158,7 +158,14 @@ public class DpiEngine {
             readerThread = new Thread(() -> readerThreadFunc(reader), "DPI-Reader");
             readerThread.start();
             waitForCompletion();
+            stats.activeConnections.set(fpManager.getAggregatedStats().totalConnections());
             System.out.print(generateReport());
+            if (config.isVerbose()) {
+                for (int i = 0; i < fpManager.getNumFPs(); i++) {
+                    ConnectionTracker tracker = fpManager.getFP(i).getConnectionTracker();
+                    tracker.forEach(conn -> System.out.println(conn.report(tracker.getFpId())));
+                }
+            }
             System.out.print(fpManager.generateClassificationReport());
             return stats.allRecordsAccountedFor();
         });
@@ -176,7 +183,7 @@ public class DpiEngine {
                     continue;
                 }
                 PacketJob job = PacketJob.fromParsed(raw, parsed, packetId++);
-                LoadBalancer lb = lbManager.getLBForPacket(job.getTuple());
+                LoadBalancer lb = lbManager.getLBForPacket(job.getFlowKey());
                 lb.getInputQueue().push(job);
             }
 

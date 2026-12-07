@@ -42,8 +42,12 @@ public class ConnectionTracker {
         return fpId;
     }
 
-    public synchronized Connection getOrCreateConnection(FiveTuple tuple) {
-        Connection existing = connections.get(tuple);
+    public Connection getOrCreateConnection(FiveTuple tuple) {
+        return getOrCreateConnection(tuple, tuple.conversationKey());
+    }
+
+    synchronized Connection getOrCreateConnection(FiveTuple tuple, FiveTuple key) {
+        Connection existing = connections.get(key);
         if (existing != null) {
             return existing;
         }
@@ -51,29 +55,19 @@ public class ConnectionTracker {
             evictOldest();
         }
         Connection conn = new Connection(tuple);
-        connections.put(tuple, conn);
+        connections.put(key, conn);
         totalSeen++;
         return conn;
     }
 
     public synchronized Connection getConnection(FiveTuple tuple) {
-        Connection conn = connections.get(tuple);
-        if (conn != null) {
-            return conn;
-        }
-        return connections.get(tuple.reverse());
+        return connections.get(tuple.conversationKey());
     }
 
     public synchronized void updateConnection(Connection conn, long packetSize, boolean isOutbound) {
         if (conn == null) return;
         conn.setLastSeen(Instant.now());
-        if (isOutbound) {
-            conn.incrementPacketsOut();
-            conn.addBytesOut(packetSize);
-        } else {
-            conn.incrementPacketsIn();
-            conn.addBytesIn(packetSize);
-        }
+        conn.recordPacket(isOutbound, packetSize);
     }
 
     public synchronized void classifyConnection(Connection conn, AppType app, String sni) {
@@ -90,11 +84,17 @@ public class ConnectionTracker {
         if (conn == null) return;
         conn.setState(ConnectionState.BLOCKED);
         conn.setAction(PacketAction.DROP);
-        blockedCount++;
+        recordBlockedPacket(conn);
+    }
+
+    synchronized void recordBlockedPacket(Connection conn) {
+        if (conn.markBlockedPacket()) {
+            blockedCount++;
+        }
     }
 
     public synchronized void closeConnection(FiveTuple tuple) {
-        Connection conn = connections.get(tuple);
+        Connection conn = getConnection(tuple);
         if (conn != null) {
             conn.setState(ConnectionState.CLOSED);
         }

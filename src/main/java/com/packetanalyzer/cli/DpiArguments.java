@@ -18,14 +18,14 @@ final class DpiArguments {
         return List.of(args).contains("--help") || List.of(args).contains("-h");
     }
 
-    static DpiArguments parse(String[] args, boolean supportsVerbose) {
+    static DpiArguments parse(String[] args) {
         if (args.length < 2) {
             throw new IllegalArgumentException("Input and output capture paths are required");
         }
         DpiArguments options = new DpiArguments();
         for (int i = 2; i < args.length; i++) {
             String key = args[i];
-            if (supportsVerbose && "--verbose".equals(key)) {
+            if ("--verbose".equals(key)) {
                 options.config.setVerbose(true);
                 continue;
             }

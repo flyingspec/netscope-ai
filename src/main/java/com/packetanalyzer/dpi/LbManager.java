@@ -44,7 +44,7 @@ public class LbManager {
     }
 
     public LoadBalancer getLBForPacket(FiveTuple tuple) {
-        int lbIndex = Math.floorMod(tuple.hashCode(), lbs.size());
+        int lbIndex = Math.floorMod(tuple.conversationKey().hashCode(), lbs.size());
         return lbs.get(lbIndex);
     }
 

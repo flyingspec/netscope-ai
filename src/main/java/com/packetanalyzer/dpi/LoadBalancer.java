@@ -78,7 +78,7 @@ public class LoadBalancer {
             PacketJob job = jobOpt.get();
             packetsReceived.incrementAndGet();
 
-            int fpIndex = selectFP(job.getTuple());
+            int fpIndex = selectFP(job.getFlowKey());
             fpQueues.get(fpIndex).push(job);
 
             packetsDispatched.incrementAndGet();

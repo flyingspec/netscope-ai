@@ -9,6 +9,7 @@ import com.packetanalyzer.pcap.RawPacket;
 public class PacketJob {
     private final long packetId;
     private final FiveTuple tuple;
+    private final FiveTuple flowKey;
     private final byte[] data;
     private final int ethOffset;
     private final int ipOffset;
@@ -26,6 +27,7 @@ public class PacketJob {
                      long tsSec, long tsUsec) {
         this.packetId = packetId;
         this.tuple = tuple;
+        this.flowKey = tuple.conversationKey();
         this.data = data;
         this.originalLength = data.length;
         this.ethOffset = ethOffset;
@@ -40,6 +42,7 @@ public class PacketJob {
 
     public long getPacketId() { return packetId; }
     public FiveTuple getTuple() { return tuple; }
+    public FiveTuple getFlowKey() { return flowKey; }
     public byte[] getData() { return data; }
     public int getEthOffset() { return ethOffset; }
     public int getIpOffset() { return ipOffset; }
