@@ -5,3 +5,4 @@ target/
 *.class
 *.pcap
 *.pcapng
+!src/test/resources/offline.pcap

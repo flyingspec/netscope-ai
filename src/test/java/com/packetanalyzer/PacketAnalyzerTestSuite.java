@@ -8,7 +8,7 @@ import com.packetanalyzer.dpi.DnsExtractor;
 import com.packetanalyzer.dpi.DpiEngine;
 import com.packetanalyzer.dpi.FiveTuple;
 import com.packetanalyzer.dpi.HttpHostExtractor;
-import com.packetanalyzer.dpi.PacketJob;
+import com.packetanalyzer.cli.DpiMtMain;
 import com.packetanalyzer.dpi.RuleManager;
 import com.packetanalyzer.dpi.SniExtractor;
 import com.packetanalyzer.dpi.ThreadSafeQueue;
@@ -18,17 +18,23 @@ import com.packetanalyzer.pcap.PcapReader;
 import com.packetanalyzer.pcap.RawPacket;
 import com.packetanalyzer.util.IpUtils;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.regex.Pattern;
 
 /**
  * Self-contained verification suite covering PCAP I/O, protocol parsing,
  * SNI/HTTP/DNS extraction, RuleManager, ConnectionTracker, ThreadSafeQueue,
- * and end-to-end DpiEngine filtering against test_dpi.pcap.
+ * and end-to-end filtering with the project-owned offline fixture.
  */
 public final class PacketAnalyzerTestSuite {
 
@@ -48,8 +54,14 @@ public final class PacketAnalyzerTestSuite {
         testHttpAndDnsExtractors();
         testThreadSafeQueue();
         testConnectionTracker();
-        testPcapReaderAndSniAgainstSample(args.length > 0 ? args[0] : "test_dpi.pcap");
-        testEndToEndDpiEngine(args.length > 0 ? args[0] : "test_dpi.pcap");
+        String fixture = "src/test/resources/offline.pcap";
+        testPacketExtraction(fixture, 4, 2, 1, 1);
+        testOfflineDomainFilter(fixture);
+        if (args.length > 0) {
+            // Optional parity check against the original 77-packet reference capture.
+            testPacketExtraction(args[0], 77, 16, 2, 4);
+            testEndToEndDpiEngine(args[0]);
+        }
 
         System.out.println("ALL TESTS PASSED (" + passed + " assertions)");
     }
@@ -149,11 +161,7 @@ public final class PacketAnalyzerTestSuite {
         check(tracker.getActiveCount() == 2, "LRU eviction should cap connections at maxConnections");
     }
 
-    private static void testPcapReaderAndSniAgainstSample(String pcapPath) {
-        if (!Files.exists(Path.of(pcapPath))) {
-            System.out.println("Skipping sample PCAP test (file not found: " + pcapPath + ")");
-            return;
-        }
+    private static void testPacketExtraction(String pcapPath, int packets, int snis, int http, int dns) {
         int total = 0;
         int sniCount = 0;
         int httpCount = 0;
@@ -189,16 +197,83 @@ public final class PacketAnalyzerTestSuite {
             }
         }
 
-        check(total == 77, "Expected 77 packets in test_dpi.pcap, got " + total);
-        check(sniCount == 16, "Expected 16 SNIs in test_dpi.pcap, got " + sniCount);
-        check(httpCount == 2, "Expected 2 HTTP requests in test_dpi.pcap, got " + httpCount);
-        check(dnsCount == 4, "Expected 4 DNS queries in test_dpi.pcap, got " + dnsCount);
+        check(total == packets, "Expected " + packets + " packets, got " + total);
+        check(sniCount == snis, "Expected " + snis + " SNIs, got " + sniCount);
+        check(httpCount == http, "Expected " + http + " HTTP requests, got " + httpCount);
+        check(dnsCount == dns, "Expected " + dns + " DNS queries, got " + dnsCount);
+    }
+
+    private static void testOfflineDomainFilter(String fixture) throws IOException {
+        List<RawPacket> input = readPackets(fixture);
+        // DNS, HTTP and the allowed TLS hello survive. Both TLS flows use the same destination.
+        List<RawPacket> expected = List.of(input.get(0), input.get(1), input.get(3));
+        Path output = Files.createTempFile("domain_filter_", ".pcap");
+        try {
+            ByteArrayOutputStream log = new ByteArrayOutputStream();
+            PrintStream original = System.out;
+            try (PrintStream capture = new PrintStream(log, true, StandardCharsets.UTF_8)) {
+                System.setOut(capture);
+                DpiMtMain.main(new String[]{fixture, output.toString(), "--block-domain", "blocked.test"});
+            } finally {
+                System.setOut(original);
+            }
+            String report = log.toString(StandardCharsets.UTF_8);
+            System.out.print(report);
+            checkReportCount(report, "Total Packets", 4);
+            checkReportCount(report, "TCP Packets", 3);
+            checkReportCount(report, "UDP Packets", 1);
+            checkReportCount(report, "Forwarded", 3);
+            checkReportCount(report, "Dropped", 1);
+            check(report.contains("blocked.test -> HTTPS"), "Report should identify the blocked TLS hostname");
+            check(report.contains("allowed.test -> HTTPS"), "Report should identify the allowed TLS hostname");
+            check(report.contains("web.test -> HTTP"), "Report should identify the HTTP host");
+            checkFilteredOutput(output, expected);
+
+            DpiEngine engine = new DpiEngine(new DpiEngine.Config());
+            check(engine.initialize(), "DpiEngine should initialize");
+            engine.blockDomain("blocked.test");
+            check(engine.processFile(fixture, output.toString()), "DpiEngine should process offline fixture");
+            check(engine.getStats().droppedPackets.get() == 1, "DpiEngine should drop one TLS packet");
+            checkFilteredOutput(output, expected);
+        } finally {
+            Files.deleteIfExists(output);
+        }
+    }
+
+    private static void checkReportCount(String report, String label, int count) {
+        String field = Pattern.quote(label + ":") + "\\h+" + count + "\\b";
+        check(Pattern.compile(field).matcher(report).find(), "Expected report field " + label + " = " + count);
+    }
+
+    private static List<RawPacket> readPackets(String path) {
+        List<RawPacket> packets = new ArrayList<>();
+        try (PcapReader reader = new PcapReader()) {
+            check(reader.open(path), "Should open " + path);
+            RawPacket packet;
+            while ((packet = reader.readNextPacket()) != null) {
+                packets.add(packet);
+            }
+        }
+        return packets;
+    }
+
+    private static void checkFilteredOutput(Path output, List<RawPacket> expected) throws IOException {
+        List<RawPacket> actual = readPackets(output.toString());
+        check(actual.size() == expected.size(), "Filtered output should contain exactly three records");
+        long expectedSize = 24; // Classic PCAP file header
+        for (RawPacket packet : expected) {
+            expectedSize += 16 + packet.getData().length;
+            check(actual.stream().anyMatch(candidate ->
+                    candidate.getHeader().getTsSec() == packet.getHeader().getTsSec()
+                    && candidate.getHeader().getTsUsec() == packet.getHeader().getTsUsec()
+                    && candidate.getHeader().getOrigLen() == packet.getHeader().getOrigLen()
+                    && Arrays.equals(candidate.getData(), packet.getData())),
+                    "Missing or changed packet at microsecond " + packet.getHeader().getTsUsec());
+        }
+        check(Files.size(output) == expectedSize, "Output should end at the last complete PCAP record");
     }
 
     private static void testEndToEndDpiEngine(String pcapPath) throws IOException {
-        if (!Files.exists(Path.of(pcapPath))) {
-            return;
-        }
         Path outPcap = Files.createTempFile("dpi_out_", ".pcap");
         try {
             DpiEngine.Config cfg = new DpiEngine.Config();
