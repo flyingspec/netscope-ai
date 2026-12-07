@@ -400,4 +400,14 @@ Therefore:
 - Avoid vague implementation plans.
 - Avoid repeatedly asking questions already answered in repository documentation.
 - Avoid unnecessary summaries of existing context.
-- Do not generate
+- Do not generate large documentation files unless requested or genuinely needed.
+
+Prefer concise, actionable reports.
+
+Ask questions only when a missing decision materially affects correctness or architecture.
+
+Never silently make major architectural decisions.
+
+Do not spend tokens repeatedly explaining the same constraints.
+
+Primary objective: deliver working, tested and maintainable software with minimal unnecessary changes.
