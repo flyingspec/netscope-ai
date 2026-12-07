@@ -1,8 +1,6 @@
 package com.packetanalyzer.dpi;
 
-import com.packetanalyzer.parser.PacketParser;
 
-import java.time.Duration;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -83,7 +81,6 @@ public class FastPathProcessor {
         while (running.get() || !inputQueue.empty()) {
             Optional<PacketJob> jobOpt = inputQueue.popWithTimeout(100);
             if (jobOpt.isEmpty()) {
-                connTracker.cleanupStale(Duration.ofSeconds(300));
                 continue;
             }
 
@@ -104,22 +101,12 @@ public class FastPathProcessor {
     }
 
     private PacketAction processPacket(PacketJob job) {
-        Connection conn = connTracker.getOrCreateConnection(job.getTuple(), job.getFlowKey());
-        if (conn == null) {
-            return PacketAction.FORWARD;
-        }
-
-        connTracker.updateConnection(conn, job.getData().length, conn.getTuple().equals(job.getTuple()));
-
-        if (job.getTuple().getProtocol() == PacketParser.Protocol.TCP) {
-            updateTcpState(conn, job.getTcpFlags());
-        }
-
-        if (conn.getState() == ConnectionState.BLOCKED) {
+        Connection conn = connTracker.observe(job);
+        if (conn.getAction() == PacketAction.DROP) {
             return PacketAction.DROP;
         }
 
-        if (conn.getState() != ConnectionState.CLASSIFIED && job.getPayloadLength() > 0) {
+        if (!conn.classified() && job.getPayloadLength() > 0) {
             inspectPayload(job, conn);
         }
 
@@ -237,32 +224,6 @@ public class FastPathProcessor {
             return PacketAction.DROP;
         }
         return PacketAction.FORWARD;
-    }
-
-    private void updateTcpState(Connection conn, int tcpFlags) {
-        boolean syn = (tcpFlags & PacketParser.TcpFlags.SYN) != 0;
-        boolean ack = (tcpFlags & PacketParser.TcpFlags.ACK) != 0;
-        boolean fin = (tcpFlags & PacketParser.TcpFlags.FIN) != 0;
-        boolean rst = (tcpFlags & PacketParser.TcpFlags.RST) != 0;
-
-        if (syn) {
-            if (ack) {
-                conn.setSynAckSeen(true);
-            } else {
-                conn.setSynSeen(true);
-            }
-        }
-        if (conn.isSynSeen() && conn.isSynAckSeen() && ack) {
-            if (conn.getState() == ConnectionState.NEW) {
-                conn.setState(ConnectionState.ESTABLISHED);
-            }
-        }
-        if (fin) {
-            conn.setFinSeen(true);
-        }
-        if (rst || (conn.isFinSeen() && ack)) {
-            conn.setState(ConnectionState.CLOSED);
-        }
     }
 
     public ThreadSafeQueue<PacketJob> getInputQueue() {

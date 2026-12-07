@@ -60,6 +60,19 @@ public class ConnectionTracker {
         return conn;
     }
 
+    public synchronized Connection observe(PacketJob job) {
+        FiveTuple key = job.getFlowKey();
+        Connection conn = connections.get(key);
+        if (conn != null && key.getProtocol() == 6 && conn.startsNewGeneration(job.getTcpFlags())) {
+            connections.remove(key);
+        }
+        conn = getOrCreateConnection(job.getTuple(), key);
+        boolean forward = conn.getTuple().equals(job.getTuple());
+        updateConnection(conn, job.getData().length, forward);
+        if (key.getProtocol() == 6) conn.observeTcp(job.getTcpFlags(), forward);
+        return conn;
+    }
+
     public synchronized Connection getConnection(FiveTuple tuple) {
         return connections.get(tuple.conversationKey());
     }
@@ -72,17 +85,16 @@ public class ConnectionTracker {
 
     public synchronized void classifyConnection(Connection conn, AppType app, String sni) {
         if (conn == null) return;
-        if (conn.getState() != ConnectionState.CLASSIFIED) {
+        if (!conn.classified()) {
             conn.setAppType(app);
             conn.setSni(sni);
-            conn.setState(ConnectionState.CLASSIFIED);
+            conn.markClassified();
             classifiedCount++;
         }
     }
 
     public synchronized void blockConnection(Connection conn) {
         if (conn == null) return;
-        conn.setState(ConnectionState.BLOCKED);
         conn.setAction(PacketAction.DROP);
         recordBlockedPacket(conn);
     }
@@ -96,7 +108,7 @@ public class ConnectionTracker {
     public synchronized void closeConnection(FiveTuple tuple) {
         Connection conn = getConnection(tuple);
         if (conn != null) {
-            conn.setState(ConnectionState.CLOSED);
+            conn.close();
         }
     }
 

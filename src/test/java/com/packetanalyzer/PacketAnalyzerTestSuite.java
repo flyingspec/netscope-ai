@@ -54,6 +54,7 @@ public final class PacketAnalyzerTestSuite {
         testHttpAndDnsExtractors();
         testThreadSafeQueue();
         testConnectionTracker();
+        LifecycleTests.run();
         String fixture = "src/test/resources/offline.pcap";
         testPacketExtraction(fixture, 4, 2, 1, 1);
         testOfflineDomainFilter(fixture);

@@ -2,8 +2,9 @@ package com.packetanalyzer.cli;
 
 import com.packetanalyzer.dpi.AppType;
 import com.packetanalyzer.dpi.DpiStats;
-import com.packetanalyzer.dpi.FiveTuple;
-import com.packetanalyzer.dpi.FlowCounters;
+import com.packetanalyzer.dpi.Connection;
+import com.packetanalyzer.dpi.ConnectionTracker;
+import com.packetanalyzer.dpi.PacketAction;
 import com.packetanalyzer.dpi.HttpHostExtractor;
 import com.packetanalyzer.dpi.PacketJob;
 import com.packetanalyzer.dpi.RuleManager;
@@ -31,17 +32,6 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 public final class DpiMtMain {
 
-    private static final class FlowEntry extends FlowCounters {
-        FlowEntry(FiveTuple firstTuple) {
-            super(firstTuple);
-        }
-
-        AppType appType = AppType.UNKNOWN;
-        String sni = "";
-        boolean blocked = false;
-        boolean classified = false;
-    }
-
     private static final class MtStats extends DpiStats {
         final Object appLock = new Object();
         final Map<AppType, Long> appCounts = new EnumMap<>(AppType.class);
@@ -62,12 +52,13 @@ public final class DpiMtMain {
         private final MtStats stats;
         private final ThreadSafeQueue<PacketJob> outputQueue;
         private final ThreadSafeQueue<PacketJob> inputQueue = new ThreadSafeQueue<>(10_000);
-        private final Map<FiveTuple, FlowEntry> flows = new HashMap<>();
+        private final ConnectionTracker flows;
         private final AtomicBoolean running = new AtomicBoolean(false);
         private final AtomicLong processed = new AtomicLong(0);
         private Thread thread;
 
         FastPathWorker(int id, RuleManager rules, MtStats stats, ThreadSafeQueue<PacketJob> outputQueue) {
+            this.flows = new ConnectionTracker(id);
             this.rules = rules;
             this.stats = stats;
             this.outputQueue = outputQueue;
@@ -101,24 +92,16 @@ public final class DpiMtMain {
 
                 processed.incrementAndGet();
                 PacketJob pkt = pktOpt.get();
-                FlowEntry flow = flows.computeIfAbsent(pkt.getFlowKey(), k -> new FlowEntry(pkt.getTuple()));
-                flow.recordPacket(pkt.getTuple(), pkt.getData().length);
-
-                if (!flow.classified) {
-                    classifyFlow(pkt, flow);
-                }
-
-                boolean drop = flow.blocked;
+                Connection flow = flows.observe(pkt);
+                if (!flow.classified()) classifyFlow(pkt, flow);
+                boolean drop = flow.getAction() == PacketAction.DROP;
                 if (!drop) {
-                    Optional<RuleManager.BlockReason> reason = rules.shouldBlock(
-                            pkt.getTuple().getSrcIp(), pkt.getTuple().getDstPort(), flow.appType, flow.sni);
-                    if (reason.isPresent()) {
-                        drop = true;
-                        flow.blocked = reason.get().appliesToConversation();
-                    }
+                    var reason = rules.shouldBlock(pkt.getTuple().getSrcIp(), pkt.getTuple().getDstPort(),
+                            flow.getAppType(), flow.getSni());
+                    drop = reason.isPresent();
+                    if (drop && reason.get().appliesToConversation()) flows.blockConnection(flow);
                 }
-
-                stats.recordApp(flow.appType, flow.sni);
+                stats.recordApp(flow.getAppType(), flow.getSni());
 
                 if (drop) {
                     stats.droppedPackets.incrementAndGet();
@@ -128,14 +111,12 @@ public final class DpiMtMain {
             }
         }
 
-        private void classifyFlow(PacketJob pkt, FlowEntry flow) {
+        private void classifyFlow(PacketJob pkt, Connection flow) {
             if (pkt.getTuple().getDstPort() == 443 && pkt.getPayloadLength() > 5) {
                 Optional<String> sni = SniExtractor.extract(
                         pkt.getData(), pkt.getPayloadOffset(), pkt.getPayloadLength());
                 if (sni.isPresent()) {
-                    flow.sni = sni.get();
-                    flow.appType = AppType.sniToAppType(sni.get());
-                    flow.classified = true;
+                    flows.classifyConnection(flow, AppType.sniToAppType(sni.get()), sni.get());
                     return;
                 }
             }
@@ -144,24 +125,21 @@ public final class DpiMtMain {
                 Optional<String> host = HttpHostExtractor.extract(
                         pkt.getData(), pkt.getPayloadOffset(), pkt.getPayloadLength());
                 if (host.isPresent()) {
-                    flow.sni = host.get();
                     AppType app = AppType.sniToAppType(host.get());
-                    flow.appType = (app == AppType.HTTPS) ? AppType.HTTP : app;
-                    flow.classified = true;
+                    flows.classifyConnection(flow, app == AppType.HTTPS ? AppType.HTTP : app, host.get());
                     return;
                 }
             }
 
             if (pkt.getTuple().getDstPort() == 53 || pkt.getTuple().getSrcPort() == 53) {
-                flow.appType = AppType.DNS;
-                flow.classified = true;
+                flows.classifyConnection(flow, AppType.DNS, "");
                 return;
             }
 
             if (pkt.getTuple().getDstPort() == 443) {
-                flow.appType = AppType.HTTPS;
+                flow.setAppType(AppType.HTTPS);
             } else if (pkt.getTuple().getDstPort() == 80) {
-                flow.appType = AppType.HTTP;
+                flow.setAppType(AppType.HTTP);
             }
         }
     }
@@ -293,11 +271,11 @@ public final class DpiMtMain {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
-        stats.activeConnections.set(fps.stream().mapToLong(fp -> fp.flows.size()).sum());
+        stats.activeConnections.set(fps.stream().mapToLong(fp -> fp.flows.getActiveCount()).sum());
         printReport();
         if (verbose) {
             for (int i = 0; i < fps.size(); i++) {
-                for (FlowEntry flow : fps.get(i).flows.values()) {
+                for (Connection flow : fps.get(i).flows.getAllConnections()) {
                     System.out.println(flow.report(i));
                 }
             }
