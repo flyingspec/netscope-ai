@@ -35,6 +35,7 @@ final class DpiArguments {
             String value = args[i];
             switch (key) {
                 case "--lbs" -> options.config.setNumLoadBalancers(positiveCount(value));
+                case "--queue-size" -> options.config.setQueueSize(positiveCount(value));
                 case "--flow-limit" -> options.config.setFlowLimit(positiveCount(value));
                 case "--fps" -> options.config.setFpsPerLb(positiveCount(value));
                 case "--block-ip" -> {

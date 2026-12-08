@@ -44,11 +44,14 @@ public class LoadBalancer {
         this.perFpCounts = new long[numFps];
     }
 
-    public void start() {
+    public void start() { start(null); }
+
+    void start(Thread.UncaughtExceptionHandler failureHandler) {
         if (!running.compareAndSet(false, true)) {
             return;
         }
         thread = new Thread(this::run, "DPI-LB-" + lbId);
+        thread.setUncaughtExceptionHandler(failureHandler);
         thread.start();
         System.out.println("[LB" + lbId + "] Started (serving FP" + fpStartId
                 + "-FP" + (fpStartId + numFps - 1) + ")");
@@ -60,17 +63,14 @@ public class LoadBalancer {
         }
         inputQueue.shutdown();
         if (thread != null) {
-            try {
-                thread.join();
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
+            OrderedOutput.join(thread);
         }
         System.out.println("[LB" + lbId + "] Stopped");
     }
 
     private void run() {
         while (running.get() || !inputQueue.empty()) {
+            if (Thread.currentThread().isInterrupted()) throw new IllegalStateException("Worker interrupted");
             Optional<PacketJob> jobOpt = inputQueue.popWithTimeout(100);
             if (jobOpt.isEmpty()) {
                 continue;

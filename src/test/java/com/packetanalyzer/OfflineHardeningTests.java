@@ -45,6 +45,7 @@ final class OfflineHardeningTests {
             tests.protocolBounds();
             tests.commandLines();
             tests.drainSmallQueues();
+            tests.captureOrder();
         } finally {
             try (var files = Files.list(dir)) {
                 for (Path file : files.toList()) Files.delete(file);
@@ -230,6 +231,43 @@ final class OfflineHardeningTests {
         count(runCli(1, "SimpleDpiMain", broken.toString(), output.toString()), "Record read errors", 1);
         runCli(1, "SimpleSniMain", broken.toString());
         runCli(0, "SimpleSniMain", unsupported.toString());
+    }
+
+    private void captureOrder() throws Exception {
+        var input = new java.io.ByteArrayOutputStream();
+        var expected = new java.io.ByteArrayOutputStream();
+        input.write(fixture, 0, 24);
+        expected.write(fixture, 0, 24);
+        for (int pass = 0; pass < 256; pass++) {
+            int offset = 24;
+            for (int i = 0; i < 4; i++) {
+                int size = ByteBuffer.wrap(fixture).order(ByteOrder.LITTLE_ENDIAN).getInt(offset + 8);
+                byte[] bytes = Arrays.copyOfRange(fixture, offset, offset + 16 + size);
+                // Nonmonotonic, unique timestamps distinguish input order from sorting by time.
+                ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).putInt(4, 5000 - pass * 4 - i);
+                input.write(bytes);
+                if (i != 2) expected.write(bytes);
+                offset += bytes.length;
+            }
+        }
+        Path capture = save("interleaved.pcap", input.toByteArray());
+        Path output = dir.resolve("ordered.pcap");
+        for (String cli : List.of("DpiEngineMain", "DpiMtMain")) {
+            for (String capacity : List.of("1", "32")) {
+                String report = runCli(0, cli, capture.toString(), output.toString(), "--queue-size", capacity,
+                        "--block-domain", "blocked.test", "--lbs", "2", "--fps", "2");
+                count(report, "Forwarded", 768);
+                check(Arrays.equals(expected.toByteArray(), Files.readAllBytes(output)), cli + " capture order");
+            }
+        }
+        for (String stage : List.of("DPI-FP-0", "DPI-LB-0", "DPI-MT-FP-0", "DPI-MT-LB-0")) {
+            byte[] previous = Files.readAllBytes(output);
+            String report = runCli(1, "InterruptPipeline", stage, capture.toString(), output.toString(),
+                    "--queue-size", "1", "--lbs", "1", "--fps", "1");
+            check(report.contains("Offline pipeline failed") && !report.contains("Packet accounting mismatch"),
+                    "Explicit failure with reconciled counts for " + stage);
+            check(Arrays.equals(previous, Files.readAllBytes(output)), "Preserve existing output for " + stage);
+        }
     }
 
     private void drainSmallQueues() throws IOException {

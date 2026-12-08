@@ -39,9 +39,11 @@ public class FpManager {
         System.out.println("[FPManager] Created " + numFps + " fast path processors");
     }
 
-    public void startAll() {
+    public void startAll() { startAll(null); }
+
+    void startAll(Thread.UncaughtExceptionHandler handler) {
         for (FastPathProcessor fp : fps) {
-            fp.start();
+            fp.start(handler);
         }
     }
 

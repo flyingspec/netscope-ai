@@ -5,6 +5,7 @@ import com.packetanalyzer.dpi.DpiStats;
 import com.packetanalyzer.dpi.Connection;
 import com.packetanalyzer.dpi.ConnectionTracker;
 import com.packetanalyzer.dpi.PacketAction;
+import com.packetanalyzer.dpi.OrderedOutput;
 import com.packetanalyzer.dpi.ProtocolInspector;
 import com.packetanalyzer.dpi.PacketJob;
 import com.packetanalyzer.dpi.RuleManager;
@@ -45,19 +46,21 @@ public final class DpiMtMain {
     private static final class FastPathWorker {
         private final RuleManager rules;
         private final MtStats stats;
-        private final ThreadSafeQueue<PacketJob> outputQueue;
-        private final ThreadSafeQueue<PacketJob> inputQueue = new ThreadSafeQueue<>(10_000);
+        private final OrderedOutput output;
+        private final ThreadSafeQueue<PacketJob> inputQueue;
         private final ConnectionTracker flows;
         private final AtomicBoolean running = new AtomicBoolean(false);
         private final AtomicLong processed = new AtomicLong(0);
         private Thread thread;
 
-        FastPathWorker(int id, RuleManager rules, MtStats stats, ThreadSafeQueue<PacketJob> outputQueue, int flowLimit) {
+        FastPathWorker(int id, RuleManager rules, MtStats stats, OrderedOutput output, int flowLimit, int capacity) {
+            inputQueue = new ThreadSafeQueue<>(capacity);
             this.flows = new ConnectionTracker(id, flowLimit);
             this.rules = rules;
             this.stats = stats;
-            this.outputQueue = outputQueue;
+            this.output = output;
             this.thread = new Thread(this::run, "DPI-MT-FP-" + id);
+            thread.setUncaughtExceptionHandler(output);
         }
 
         void start() {
@@ -68,11 +71,7 @@ public final class DpiMtMain {
         void stop() {
             running.set(false);
             inputQueue.shutdown();
-            try {
-                thread.join();
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
+            OrderedOutput.join(thread);
         }
 
         ThreadSafeQueue<PacketJob> queue() { return inputQueue; }
@@ -80,6 +79,7 @@ public final class DpiMtMain {
 
         private void run() {
             while (running.get() || !inputQueue.empty()) {
+                if (Thread.currentThread().isInterrupted()) throw new IllegalStateException("Worker interrupted");
                 Optional<PacketJob> pktOpt = inputQueue.popWithTimeout(100);
                 if (pktOpt.isEmpty()) {
                     continue;
@@ -98,11 +98,7 @@ public final class DpiMtMain {
                 }
                 stats.recordApp(flow.getAppType());
 
-                if (drop) {
-                    stats.droppedPackets.incrementAndGet();
-                } else {
-                    outputQueue.push(pkt);
-                }
+                output.complete(pkt, drop ? PacketAction.DROP : PacketAction.FORWARD);
             }
         }
 
@@ -110,14 +106,16 @@ public final class DpiMtMain {
 
     private static final class LoadBalancerWorker {
         private final List<FastPathWorker> fps;
-        private final ThreadSafeQueue<PacketJob> inputQueue = new ThreadSafeQueue<>(10_000);
+        private final ThreadSafeQueue<PacketJob> inputQueue;
         private final AtomicBoolean running = new AtomicBoolean(false);
         private final AtomicLong dispatched = new AtomicLong(0);
         private final Thread thread;
 
-        LoadBalancerWorker(int id, List<FastPathWorker> fps) {
+        LoadBalancerWorker(int id, List<FastPathWorker> fps, int capacity, OrderedOutput output) {
+            inputQueue = new ThreadSafeQueue<>(capacity);
             this.fps = fps;
             this.thread = new Thread(this::run, "DPI-MT-LB-" + id);
+            thread.setUncaughtExceptionHandler(output);
         }
 
         void start() {
@@ -128,11 +126,7 @@ public final class DpiMtMain {
         void stop() {
             running.set(false);
             inputQueue.shutdown();
-            try {
-                thread.join();
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
+            OrderedOutput.join(thread);
         }
 
         ThreadSafeQueue<PacketJob> queue() { return inputQueue; }
@@ -140,6 +134,7 @@ public final class DpiMtMain {
 
         private void run() {
             while (running.get() || !inputQueue.empty()) {
+                if (Thread.currentThread().isInterrupted()) throw new IllegalStateException("Worker interrupted");
                 Optional<PacketJob> pktOpt = inputQueue.popWithTimeout(100);
                 if (pktOpt.isEmpty()) {
                     continue;
@@ -156,15 +151,16 @@ public final class DpiMtMain {
     private final boolean verbose;
     private final RuleManager rules = new RuleManager();
     private final MtStats stats = new MtStats();
-    private final ThreadSafeQueue<PacketJob> outputQueue = new ThreadSafeQueue<>(10_000);
+    private final OrderedOutput output;
     private final List<FastPathWorker> fps = new ArrayList<>();
     private final List<LoadBalancerWorker> lbs = new ArrayList<>();
 
     public DpiMtMain(int numLbs, int fpsPerLb) {
-        this(numLbs, fpsPerLb, false, ConnectionTracker.DEFAULT_LIMIT);
+        this(numLbs, fpsPerLb, false, ConnectionTracker.DEFAULT_LIMIT, 10_000);
     }
 
-    private DpiMtMain(int numLbs, int fpsPerLb, boolean verbose, int flowLimit) {
+    private DpiMtMain(int numLbs, int fpsPerLb, boolean verbose, int flowLimit, int capacity) {
+        output = new OrderedOutput(capacity, stats);
         this.verbose = verbose;
         int totalFps = numLbs * fpsPerLb;
         System.out.println();
@@ -176,12 +172,12 @@ public final class DpiMtMain {
         System.out.println("╚══════════════════════════════════════════════════════════════╝\n");
 
         for (int i = 0; i < totalFps; i++) {
-            fps.add(new FastPathWorker(i, rules, stats, outputQueue, flowLimit));
+            fps.add(new FastPathWorker(i, rules, stats, output, flowLimit, capacity));
         }
 
         for (int lb = 0; lb < numLbs; lb++) {
             int start = lb * fpsPerLb;
-            lbs.add(new LoadBalancerWorker(lb, new ArrayList<>(fps.subList(start, start + fpsPerLb))));
+            lbs.add(new LoadBalancerWorker(lb, new ArrayList<>(fps.subList(start, start + fpsPerLb)), capacity, output));
         }
     }
 
@@ -190,21 +186,9 @@ public final class DpiMtMain {
     }
 
     private boolean filter(PcapReader reader, PcapWriter writer) {
+        output.open(writer);
         for (FastPathWorker fp : fps) fp.start();
         for (LoadBalancerWorker lb : lbs) lb.start();
-
-        Thread outputThread = new Thread(() -> {
-            Optional<PacketJob> next;
-            while ((next = outputQueue.pop()).isPresent()) {
-                PacketJob job = next.get();
-                if (writer.writePacket(job.getTsSec(), job.getTsUsec(), job.getData(), job.getOriginalLength())) {
-                    stats.forwardedPackets.incrementAndGet();
-                } else {
-                    stats.erroredPackets.incrementAndGet();
-                }
-            }
-        }, "DPI-MT-Output");
-        outputThread.start();
 
         try {
             System.out.println("[Reader] Processing packets...");
@@ -215,6 +199,7 @@ public final class DpiMtMain {
                 if (parsed == null) {
                     continue;
                 }
+                if (!output.admit()) break;
                 PacketJob pkt = PacketJob.fromParsed(raw, parsed, pktId++, stats.getCaptureMicros());
                 int lbIdx = Math.floorMod(pkt.getFlowKey().hashCode(), lbs.size());
                 lbs.get(lbIdx).queue().push(pkt);
@@ -224,17 +209,15 @@ public final class DpiMtMain {
         } catch (UncheckedIOException e) {
             stats.recordReadErrors.incrementAndGet();
             System.err.println(e.getMessage());
+        } catch (RuntimeException e) {
+            output.fail(e);
         }
 
         for (LoadBalancerWorker lb : lbs) lb.stop();
         for (FastPathWorker fp : fps) fp.stop();
 
-        outputQueue.shutdown();
-        try {
-            outputThread.join();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
+        if (Thread.currentThread().isInterrupted()) output.fail(new InterruptedException());
+        boolean success = output.finish();
         for (FastPathWorker fp : fps) {
             fp.flows.finishCapture(stats.getCaptureMicros());
             stats.addRetention(fp.flows.getStats());
@@ -248,7 +231,7 @@ public final class DpiMtMain {
                 }
             }
         }
-        return stats.allRecordsAccountedFor();
+        return stats.allRecordsAccountedFor() && success;
     }
 
     private void printReport() {
@@ -324,7 +307,7 @@ public final class DpiMtMain {
             return;
         }
         DpiMtMain engine = new DpiMtMain(options.config.getNumLoadBalancers(), options.config.getFpsPerLb(),
-                options.config.isVerbose(), options.config.getFlowLimit());
+                options.config.isVerbose(), options.config.getFlowLimit(), options.config.getQueueSize());
         if (!options.applyRules(engine.rules) || !engine.process(args[0], args[1])) {
             System.err.println("Failed to process file");
             System.exit(1);
@@ -344,6 +327,7 @@ public final class DpiMtMain {
                   --block-ip <ip>        Block source IP
                   --block-app <app>      Block application (YouTube, Facebook, etc.)
                   --block-domain <dom>   Block domain (substring or *.wildcard match)
+                  --queue-size <n>       Queue and ordered output window capacity (default: 10000)
                   --flow-limit <n>       Maximum retained flows per worker (default: 100000)
                   --verbose              Report worker and directional counts per flow
                   --rules <file>         Load blocking rules from file

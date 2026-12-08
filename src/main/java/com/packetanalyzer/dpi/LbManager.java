@@ -31,9 +31,11 @@ public class LbManager {
         System.out.println("[LBManager] Created " + numLbs + " load balancers, " + fpsPerLb + " FPs each");
     }
 
-    public void startAll() {
+    public void startAll() { startAll(null); }
+
+    void startAll(Thread.UncaughtExceptionHandler handler) {
         for (LoadBalancer lb : lbs) {
-            lb.start();
+            lb.start(handler);
         }
     }
 

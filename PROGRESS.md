@@ -33,3 +33,11 @@ Both multithreaded CLIs inspect complete HTTP/1 request headers, TLS ClientHello
 For client traffic to TCP ports 80, 443 and 53, workers can retain one partial message per flow. On-demand payload buffers are limited to 16 KiB per flow and 4 MiB per worker. Contiguous segments and identical overlapping bytes can complete a message. Gaps and conflicting overlaps discard the partial message. Filtering takes effect on the packet that supplies sufficient evidence. HTTP pipelining, out-of-order reconstruction, and TLS handshakes spanning multiple TLS records remain outside this scope.
 
 Local verification passed 464 self-contained assertions and 716 with the 77-packet reference capture. The regression fixtures exercise both CLIs, split messages, retransmissions, gaps, conflicting overlap and worker buffer capacity.
+
+## Phase 2 Milestone 4 — Ordered offline output and worker failure
+
+Both multithreaded engines now emit forwarded records in their original input sequence. Each parsed job reserves an output slot before dispatch, and a forward or drop decision retires that slot in sequence. The shared ordered writer bounds outstanding jobs by the configured queue capacity. Both CLIs accept `--queue-size`, with a default of 10,000. Workers serialize writes while retiring consecutive decisions. The throughput impact has not been benchmarked.
+
+A worker failure wakes a waiting reader. Shutdown joins the workers, counts outstanding admitted records as errors, and discards the temporary capture on failure. The regressions interrupt a fast-path worker and a load balancer in each CLI under a capacity-one configuration. Each process returned failure within the test deadline and preserved the existing destination file.
+
+Local verification passed 488 self-contained assertions and 740 including the reference capture. A separate replay of 4,096 input records produced the expected 3,072 forwarded records byte for byte in input order in both engines with one and four workers.

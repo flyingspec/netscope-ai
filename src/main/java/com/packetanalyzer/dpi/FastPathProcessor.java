@@ -58,11 +58,14 @@ public class FastPathProcessor {
         this.outputCallback = outputCallback;
     }
 
-    public void start() {
+    public void start() { start(null); }
+
+    void start(Thread.UncaughtExceptionHandler failureHandler) {
         if (!running.compareAndSet(false, true)) {
             return;
         }
         thread = new Thread(this::run, "DPI-FP-" + fpId);
+        thread.setUncaughtExceptionHandler(failureHandler);
         thread.start();
         System.out.println("[FP" + fpId + "] Started");
     }
@@ -73,17 +76,14 @@ public class FastPathProcessor {
         }
         inputQueue.shutdown();
         if (thread != null) {
-            try {
-                thread.join();
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
+            OrderedOutput.join(thread);
         }
         System.out.println("[FP" + fpId + "] Stopped (processed " + packetsProcessed.get() + " packets)");
     }
 
     private void run() {
         while (running.get() || !inputQueue.empty()) {
+            if (Thread.currentThread().isInterrupted()) throw new IllegalStateException("Worker interrupted");
             Optional<PacketJob> jobOpt = inputQueue.popWithTimeout(100);
             if (jobOpt.isEmpty()) {
                 continue;

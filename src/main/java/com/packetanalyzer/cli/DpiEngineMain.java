@@ -54,6 +54,7 @@ public final class DpiEngineMain {
                   --rules <file>         Load blocking rules from file
                   --lbs <n>              Number of load balancer threads (default: 2)
                   --fps <n>              FP threads per LB (default: 2)
+                  --queue-size <n>       Queue and ordered output window capacity (default: 10000)
                   --flow-limit <n>       Maximum retained flows per worker (default: 100000)
                   --verbose              Report worker and directional counts per flow
 
