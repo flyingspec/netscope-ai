@@ -51,6 +51,8 @@ final class BidirectionalFlowTests {
             ProtocolTests.http(dir);
             ProtocolTests.tls(dir);
             ProtocolTests.dns(dir);
+            ProtocolTests.split(dir);
+            com.packetanalyzer.dpi.InspectionBudgetTest.run();
             writeSynthetic(input, tcp);
             Files.writeString(dir.resolve("rules.txt"), """
                     [BLOCKED_IPS]

@@ -58,7 +58,7 @@ public final class HttpHostExtractor {
         if (host.isPresent()) {
             AppType app = AppType.sniToAppType(host.get());
             tracker.classifyConnection(flow, app == AppType.HTTPS ? AppType.HTTP : app, host.get());
-            return app != AppType.HTTPS && app != AppType.HTTP && app != AppType.UNKNOWN;
+            return true;
         } else if (!flow.classified()) {
             flow.setAppType(AppType.HTTP);
         }

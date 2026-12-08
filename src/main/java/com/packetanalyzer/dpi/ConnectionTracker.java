@@ -28,6 +28,7 @@ public class ConnectionTracker {
     // Both indexes follow packet order at a monotonic capture-time watermark.
     private final LinkedHashSet<FiveTuple> tcp = new LinkedHashSet<>();
     private final LinkedHashSet<FiveTuple> udp = new LinkedHashSet<>();
+    private final TcpInspectionBuffer inspection = new TcpInspectionBuffer();
     private Instant watermark = Instant.EPOCH;
     private long expired;
     private long evicted;
@@ -88,6 +89,10 @@ public class ConnectionTracker {
         return conn;
     }
 
+    synchronized PacketJob inspectionPayload(PacketJob packet) {
+        return inspection.inspect(packet);
+    }
+
     public synchronized Connection getConnection(FiveTuple tuple) {
         return connections.get(tuple.conversationKey());
     }
@@ -114,6 +119,7 @@ public class ConnectionTracker {
 
     public synchronized void blockConnection(Connection conn) {
         if (conn == null) return;
+        inspection.release(conn.getTuple().conversationKey());
         conn.setAction(PacketAction.DROP);
         recordBlockedPacket(conn);
     }
@@ -135,6 +141,11 @@ public class ConnectionTracker {
         return expire(tcp, timeout) + expire(udp, timeout);
     }
 
+    public synchronized void finishCapture(long micros) {
+        advanceCaptureTime(micros);
+        inspection.clear();
+    }
+
     public synchronized void advanceCaptureTime(long micros) {
         Instant now = Instant.ofEpochSecond(micros / 1_000_000, micros % 1_000_000 * 1000);
         if (!now.isAfter(watermark)) return;
@@ -148,6 +159,7 @@ public class ConnectionTracker {
     }
 
     private void remove(FiveTuple key) {
+        inspection.release(key);
         connections.remove(key);
         index(key).remove(key);
     }
@@ -178,6 +190,7 @@ public class ConnectionTracker {
     }
 
     public synchronized void clear() {
+        inspection.clear();
         connections.clear();
         tcp.clear();
         udp.clear();

@@ -167,7 +167,7 @@ public class DpiEngine {
             waitForCompletion();
             for (int i = 0; i < fpManager.getNumFPs(); i++) {
                 ConnectionTracker tracker = fpManager.getFP(i).getConnectionTracker();
-                tracker.advanceCaptureTime(stats.getCaptureMicros());
+                tracker.finishCapture(stats.getCaptureMicros());
                 stats.addRetention(tracker.getStats());
             }
             stats.activeConnections.set(fpManager.getAggregatedStats().totalConnections());

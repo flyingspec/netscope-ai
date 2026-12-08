@@ -25,3 +25,11 @@ Both offline engines use the same worker-local tracker. TCP establishment requir
 Idle expiry uses the largest capture timestamp observed by the reader through the current record. Each worker advances on its next packet and all workers advance at EOF. An entry expires at 60 idle seconds for UDP or 300 for TCP. Earlier timestamps cannot move the clock backward. Closed entries retain trailing packets until expiry, eviction or a new generation. At capacity, a worker evicts its least recently touched entry. The default cap is 100,000 conversations per worker, configurable through `--flow-limit`. The reports count expiry, capacity eviction and tuple reuse separately. Retained entries supply the end-of-run domain inventory.
 
 On 8 December 2026 the self-contained suite passed 361 assertions locally. Including the reference capture passed 613. Both CLIs passed one- and four-worker replays that check exact forwarded records after a blocked reset and tuple reuse, capture-time gaps, capacity pressure and backward timestamps. The reference still yields 27 conversations from 43 directional tuples. The next milestone is shared protocol-aware DPI extraction.
+
+## Phase 2 Milestone 3 — Shared protocol inspection
+
+Both multithreaded CLIs inspect complete HTTP/1 request headers, TLS ClientHello server names and DNS questions through one worker entry point. A later complete HTTP request or DNS question can update the name on an open flow. DNS inspection supports ordinary uncompressed questions over UDP and a single length-prefixed message over TCP.
+
+For client traffic to TCP ports 80, 443 and 53, workers can retain one partial message per flow. On-demand payload buffers are limited to 16 KiB per flow and 4 MiB per worker. Contiguous segments and identical overlapping bytes can complete a message. Gaps and conflicting overlaps discard the partial message. Filtering takes effect on the packet that supplies sufficient evidence. HTTP pipelining, out-of-order reconstruction, and TLS handshakes spanning multiple TLS records remain outside this scope.
+
+Local verification passed 464 self-contained assertions and 716 with the 77-packet reference capture. The regression fixtures exercise both CLIs, split messages, retransmissions, gaps, conflicting overlap and worker buffer capacity.

@@ -7,6 +7,7 @@ import java.util.Arrays;
 import com.packetanalyzer.dpi.HttpHostExtractor;
 import com.packetanalyzer.pcap.*;
 import java.nio.charset.StandardCharsets;
+import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -86,6 +87,41 @@ final class ProtocolTests {
             write(writer, 6, 6, 53, 456, framed);
         }
         verify(dir, input, "blocked.test", List.of(1L,2L,3L,5L));
+    }
+
+    static void split(Path dir) throws Exception {
+        Path input = dir.resolve("split.pcap");
+        byte[] dns = question();
+        byte[] framed = ByteBuffer.allocate(2 + dns.length).putShort((short)dns.length).put(dns).array();
+        byte[][] messages = {"GET / HTTP/1.1\r\nHost: blocked.test\r\n\r\n".getBytes(StandardCharsets.US_ASCII),
+                hello(), framed};
+        int[] ports = {80, 443, 53};
+        List<Long> forwarded = new ArrayList<>();
+        try (PcapWriter writer = writer(input)) {
+            int id = 0;
+            for (int i = 0; i < ports.length; i++) {
+                int cut = messages[i].length / 2;
+                byte[] first = Arrays.copyOf(messages[i], cut);
+                byte[] second = Arrays.copyOfRange(messages[i], cut, messages[i].length);
+                for (int gap : List.of(0, 1, -1)) {
+                    int source = 1234 + gap;
+                    for (int copy = 0; copy < 2; copy++) {
+                        writeSegment(writer, ++id, ports[i], source, -10, first);
+                        forwarded.add((long)id);
+                    }
+                    writeSegment(writer, ++id, ports[i], source, -10 + cut + gap, second);
+                    if (gap != 0) forwarded.add((long)id);
+                }
+            }
+        }
+        verify(dir, input, "blocked.test", forwarded);
+    }
+
+    private static void writeSegment(PcapWriter writer, int id, int port, int source, int seq, byte[] payload) {
+        byte[] frame = BidirectionalFlowTests.frame(new FiveTuple(1, 2, source, port, 6), payload.length);
+        ByteBuffer.wrap(frame).putInt(38, seq);
+        System.arraycopy(payload, 0, frame, 54, payload.length);
+        check(writer.writePacket(0, id, frame), "Write TCP segment");
     }
 
     static PcapWriter writer(Path path) {

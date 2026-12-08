@@ -42,6 +42,10 @@ public class PacketJob {
         this.tsUsec = tsUsec;
     }
 
+    PacketJob inspectionView(byte[] payload, int length) {
+        return new PacketJob(packetId, tuple, payload, 0, 0, 0, 0, length, tcpFlags, tsSec, tsUsec);
+    }
+
     public long getPacketId() { return packetId; }
     public FiveTuple getTuple() { return tuple; }
     public FiveTuple getFlowKey() { return flowKey; }

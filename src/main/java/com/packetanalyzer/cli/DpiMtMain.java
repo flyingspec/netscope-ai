@@ -5,11 +5,9 @@ import com.packetanalyzer.dpi.DpiStats;
 import com.packetanalyzer.dpi.Connection;
 import com.packetanalyzer.dpi.ConnectionTracker;
 import com.packetanalyzer.dpi.PacketAction;
-import com.packetanalyzer.dpi.HttpHostExtractor;
-import com.packetanalyzer.dpi.DnsExtractor;
+import com.packetanalyzer.dpi.ProtocolInspector;
 import com.packetanalyzer.dpi.PacketJob;
 import com.packetanalyzer.dpi.RuleManager;
-import com.packetanalyzer.dpi.SniExtractor;
 import com.packetanalyzer.dpi.ThreadSafeQueue;
 import com.packetanalyzer.parser.ParsedPacket;
 import com.packetanalyzer.pcap.FilteredCapture;
@@ -90,13 +88,7 @@ public final class DpiMtMain {
                 processed.incrementAndGet();
                 PacketJob pkt = pktOpt.get();
                 Connection flow = flows.observe(pkt);
-                if (pkt.getTuple().getDstPort() == 53 || pkt.getTuple().getSrcPort() == 53) {
-                    DnsExtractor.inspect(pkt, flow, flows);
-                } else if (pkt.getTuple().getProtocol() == 6 && pkt.getTuple().getDstPort() == 80) {
-                    HttpHostExtractor.inspect(pkt, flow, flows);
-                } else if (!flow.classified()) {
-                    classifyFlow(pkt, flow);
-                }
+                ProtocolInspector.inspect(pkt, flow, flows);
                 boolean drop = flow.getAction() == PacketAction.DROP;
                 if (!drop) {
                     var reason = rules.shouldBlock(pkt.getTuple().getSrcIp(), pkt.getTuple().getDstPort(),
@@ -114,20 +106,6 @@ public final class DpiMtMain {
             }
         }
 
-        private void classifyFlow(PacketJob pkt, Connection flow) {
-            if (pkt.getTuple().getProtocol() == 6 && (pkt.getTuple().getDstPort() == 443 || pkt.getPayloadLength() >= 50)) {
-                Optional<String> sni = SniExtractor.extract(
-                        pkt.getData(), pkt.getPayloadOffset(), pkt.getPayloadLength());
-                if (sni.isPresent()) {
-                    flows.classifyConnection(flow, AppType.sniToAppType(sni.get()), sni.get());
-                    return;
-                }
-            }
-
-            if (pkt.getTuple().getProtocol() == 6 && pkt.getTuple().getDstPort() == 443) {
-                flow.setAppType(AppType.HTTPS);
-            }
-        }
     }
 
     private static final class LoadBalancerWorker {
@@ -258,7 +236,7 @@ public final class DpiMtMain {
             Thread.currentThread().interrupt();
         }
         for (FastPathWorker fp : fps) {
-            fp.flows.advanceCaptureTime(stats.getCaptureMicros());
+            fp.flows.finishCapture(stats.getCaptureMicros());
             stats.addRetention(fp.flows.getStats());
         }
         stats.activeConnections.set(fps.stream().mapToLong(fp -> fp.flows.getActiveCount()).sum());

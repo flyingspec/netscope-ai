@@ -111,58 +111,13 @@ public class FastPathProcessor {
             return PacketAction.DROP;
         }
 
-        if (job.getTuple().getDstPort() == 53 || job.getTuple().getSrcPort() == 53) {
-            DnsExtractor.inspect(job, conn, connTracker);
-        } else if (job.getTuple().getProtocol() == 6 && job.getTuple().getDstPort() == 80) {
-            if (HttpHostExtractor.inspect(job, conn, connTracker)) classificationHits.incrementAndGet();
-        } else if (!conn.classified() && job.getPayloadLength() > 0) {
-            inspectPayload(job, conn);
+        ProtocolInspector.Evidence evidence = ProtocolInspector.inspect(job, conn, connTracker);
+        if (evidence == ProtocolInspector.Evidence.TLS_SNI) sniExtractions.incrementAndGet();
+        if (evidence != ProtocolInspector.Evidence.NONE && conn.getAppType() != AppType.HTTP
+                && conn.getAppType() != AppType.HTTPS && conn.getAppType() != AppType.UNKNOWN) {
+            classificationHits.incrementAndGet();
         }
-
         return checkRules(job, conn);
-    }
-
-    private void inspectPayload(PacketJob job, Connection conn) {
-        int payloadLen = job.getPayloadLength();
-        int payloadOffset = job.getPayloadOffset();
-        byte[] data = job.getData();
-
-        if (payloadLen <= 0 || payloadOffset >= data.length) {
-            return;
-        }
-
-        if (tryExtractSni(job, conn)) {
-            return;
-        }
-
-
-        if (job.getTuple().getProtocol() == 6 && job.getTuple().getDstPort() == 443) {
-            conn.setAppType(AppType.HTTPS);
-        }
-    }
-
-    private boolean tryExtractSni(PacketJob job, Connection conn) {
-        if (job.getTuple().getProtocol() != 6 || (job.getTuple().getDstPort() != 443 && job.getPayloadLength() < 50)) {
-            return false;
-        }
-        int payloadOffset = job.getPayloadOffset();
-        int payloadLen = job.getPayloadLength();
-        byte[] data = job.getData();
-        if (payloadOffset >= data.length || payloadLen <= 0) {
-            return false;
-        }
-
-        Optional<String> sni = SniExtractor.extract(data, payloadOffset, payloadLen);
-        if (sni.isPresent()) {
-            sniExtractions.incrementAndGet();
-            AppType app = AppType.sniToAppType(sni.get());
-            connTracker.classifyConnection(conn, app, sni.get());
-            if (app != AppType.UNKNOWN && app != AppType.HTTPS) {
-                classificationHits.incrementAndGet();
-            }
-            return true;
-        }
-        return false;
     }
 
     private PacketAction checkRules(PacketJob job, Connection conn) {
