@@ -5,6 +5,7 @@ import java.io.EOFException;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
@@ -13,6 +14,12 @@ import java.nio.ByteOrder;
  * little-endian and big-endian PCAP byte orders.
  */
 public class PcapReader implements AutoCloseable {
+    private static final long LINK_TYPE_MASK = 0x0000_ffffL;
+    private static final long LINKTYPE_ETHERNET = 1;
+    // Maximum IPv4 datagram plus the untagged Ethernet header and a captured FCS.
+    private static final int MAX_CAPTURED_RECORD_BYTES = 0xffff + 14 + 4;
+    // Classic PCAP reserves bits 16-25 and bit 27. Bit 26 and bits 28-31 carry FCS metadata.
+    private static final long RESERVED_LINK_INFO_BITS = 0x0bff_0000L;
     private InputStream inputStream;
     private PcapGlobalHeader globalHeader;
     private boolean needsByteSwap = false;
@@ -23,6 +30,10 @@ public class PcapReader implements AutoCloseable {
      */
     public boolean open(String filename) {
         close();
+        if (filename == null || filename.isBlank()) {
+            System.err.println("Error: PCAP file path must not be empty");
+            return false;
+        }
 
         try {
             inputStream = new BufferedInputStream(new FileInputStream(filename));
@@ -56,6 +67,13 @@ public class PcapReader implements AutoCloseable {
             long snaplen = buf.getInt() & 0xFFFFFFFFL;
             long network = buf.getInt() & 0xFFFFFFFFL;
 
+            if (versionMajor != 2 || versionMinor != 4 || snaplen == 0) {
+                throw new IOException("Unsupported PCAP version or invalid snapshot length");
+            }
+            if ((network & RESERVED_LINK_INFO_BITS) != 0) {
+                throw new IOException("Reserved bits set in PCAP link-layer information");
+            }
+
             globalHeader = new PcapGlobalHeader(
                     PcapGlobalHeader.MAGIC_NATIVE,
                     versionMajor, versionMinor, thiszone, sigfigs, snaplen, network
@@ -64,7 +82,7 @@ public class PcapReader implements AutoCloseable {
             System.out.println("Opened PCAP file: " + filename);
             System.out.println("  Version: " + versionMajor + "." + versionMinor);
             System.out.println("  Snaplen: " + snaplen + " bytes");
-            System.out.println("  Link type: " + network + (network == 1 ? " (Ethernet)" : ""));
+            System.out.println("  Link type: " + (network & LINK_TYPE_MASK) + (isEthernet() ? " (Ethernet)" : ""));
             return true;
         } catch (IOException e) {
             System.err.println("Error: Could not open file: " + filename + " (" + e.getMessage() + ")");
@@ -74,11 +92,12 @@ public class PcapReader implements AutoCloseable {
     }
 
     /**
-     * Reads the next packet from the PCAP stream. Returns null on EOF or error.
+     * Reads the next packet from the PCAP stream. Returns null only at a clean record boundary at EOF.
+     * @throws UncheckedIOException if the file ends within a record or a record is invalid
      */
     public RawPacket readNextPacket() {
         if (inputStream == null) {
-            return null;
+            throw new IllegalStateException("PCAP reader is closed");
         }
 
         try {
@@ -93,22 +112,23 @@ public class PcapReader implements AutoCloseable {
             long inclLen = buf.getInt() & 0xFFFFFFFFL;
             long origLen = buf.getInt() & 0xFFFFFFFFL;
 
-            if (inclLen > globalHeader.getSnaplen() || inclLen > 65535) {
-                System.err.println("Error: Invalid packet length: " + inclLen);
-                return null;
+            if (inclLen > globalHeader.getSnaplen() || inclLen > MAX_CAPTURED_RECORD_BYTES || inclLen > origLen) {
+                throw new IOException("Invalid captured length " + inclLen + " (original " + origLen + ")");
+            }
+            if (tsUsec >= 1_000_000) {
+                throw new IOException("Invalid microsecond timestamp " + tsUsec);
             }
 
             byte[] data = readExact((int) inclLen);
             if (data == null) {
-                System.err.println("Error: Could not read packet data");
-                return null;
+                throw new EOFException("Missing captured packet data");
             }
 
             PcapPacketHeader pktHeader = new PcapPacketHeader(tsSec, tsUsec, inclLen, origLen);
             return new RawPacket(pktHeader, data);
         } catch (IOException e) {
-            System.err.println("Error reading packet: " + e.getMessage());
-            return null;
+            close();
+            throw new UncheckedIOException("Error reading PCAP record: " + e.getMessage(), e);
         }
     }
 
@@ -148,6 +168,10 @@ public class PcapReader implements AutoCloseable {
         return globalHeader;
     }
 
+    public boolean isEthernet() {
+        return globalHeader != null && (globalHeader.getNetwork() & LINK_TYPE_MASK) == LINKTYPE_ETHERNET;
+    }
+
     public boolean isOpen() {
         return inputStream != null;
     }
@@ -166,5 +190,6 @@ public class PcapReader implements AutoCloseable {
             inputStream = null;
         }
         needsByteSwap = false;
+        globalHeader = null;
     }
 }

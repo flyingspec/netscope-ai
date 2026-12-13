@@ -5,6 +5,7 @@ import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 
 /**
  * Manages a pool of {@link FastPathProcessor} worker threads and aggregates their reports.
@@ -13,11 +14,17 @@ public class FpManager {
 
     public record AggregatedStats(
             long totalProcessed,
-            long totalForwarded,
-            long totalDropped,
+            long totalForwardDecisions,
+            long totalDropDecisions,
             long totalConnections
-    ) {}
+    ) {
+        /** @deprecated Use totalForwardDecisions(). */
+        @Deprecated public long totalForwarded() { return totalForwardDecisions; }
+        /** @deprecated Use totalDropDecisions(). */
+        @Deprecated public long totalDropped() { return totalDropDecisions; }
+    }
 
+    private boolean lifecycleConsumed;
     private final List<FastPathProcessor> fps;
 
     public FpManager(int numFps, RuleManager ruleManager,
@@ -27,20 +34,42 @@ public class FpManager {
 
     public FpManager(int numFps, RuleManager ruleManager,
                      FastPathProcessor.PacketOutputCallback outputCallback, int queueCapacity) {
+        this(numFps, ruleManager, outputCallback, queueCapacity, ConnectionTracker.DEFAULT_LIMIT);
+    }
+
+    public FpManager(int numFps, RuleManager ruleManager,
+                     FastPathProcessor.PacketOutputCallback outputCallback, int queueCapacity, int flowLimit) {
+        if (numFps < 1 || queueCapacity < 1 || flowLimit < 1) {
+            throw new IllegalArgumentException("Fast path count, queue capacity, and flow limit must be positive");
+        }
         this.fps = new ArrayList<>(numFps);
         for (int i = 0; i < numFps; i++) {
-            fps.add(new FastPathProcessor(i, ruleManager, outputCallback, queueCapacity));
+            fps.add(new FastPathProcessor(i, ruleManager, outputCallback, queueCapacity, flowLimit));
         }
         System.out.println("[FPManager] Created " + numFps + " fast path processors");
     }
 
-    public void startAll() {
-        for (FastPathProcessor fp : fps) {
-            fp.start();
+    public void startAll() { startAll(null); }
+
+    void startAll(Thread.UncaughtExceptionHandler handler) {
+        startAll(handler, Thread::start);
+    }
+
+    synchronized void startAll(Thread.UncaughtExceptionHandler handler, Consumer<Thread> starter) {
+        if (lifecycleConsumed) throw new IllegalStateException("FpManager can only be started once");
+        lifecycleConsumed = true;
+        try {
+            for (FastPathProcessor fp : fps) {
+                fp.start(handler, starter);
+            }
+        } catch (Throwable failure) {
+            stopAll();
+            throw failure;
         }
     }
 
-    public void stopAll() {
+    public synchronized void stopAll() {
+        lifecycleConsumed = true;
         for (FastPathProcessor fp : fps) {
             fp.stop();
         }
@@ -84,8 +113,8 @@ public class FpManager {
         for (FastPathProcessor fp : fps) {
             FastPathProcessor.FPStats stats = fp.getStats();
             processed += stats.packetsProcessed();
-            forwarded += stats.packetsForwarded();
-            dropped += stats.packetsDropped();
+            forwarded += stats.forwardDecisions();
+            dropped += stats.dropDecisions();
             connections += stats.connectionsTracked();
         }
         return new AggregatedStats(processed, forwarded, dropped, connections);

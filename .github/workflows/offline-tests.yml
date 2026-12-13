@@ -1,0 +1,20 @@
+name: Offline packet analysis
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  offline-tests:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Build and verify the offline filter
+        shell: pwsh
+        run: ./build.ps1 -Test

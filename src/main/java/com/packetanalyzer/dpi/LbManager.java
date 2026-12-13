@@ -2,6 +2,7 @@ package com.packetanalyzer.dpi;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Consumer;
 
 /**
  * Manages a pool of {@link LoadBalancer} threads and assigns each incoming packet
@@ -11,6 +12,7 @@ public class LbManager {
 
     public record AggregatedStats(long totalReceived, long totalDispatched) {}
 
+    private boolean lifecycleConsumed;
     private final List<LoadBalancer> lbs;
     private final int fpsPerLb;
 
@@ -20,6 +22,13 @@ public class LbManager {
 
     public LbManager(int numLbs, int fpsPerLb,
                      List<ThreadSafeQueue<PacketJob>> fpQueues, int queueCapacity) {
+        if (numLbs < 1 || fpsPerLb < 1 || queueCapacity < 1) {
+            throw new IllegalArgumentException("Load balancer, fast path, and queue counts must be positive");
+        }
+        long totalFps = (long) numLbs * fpsPerLb;
+        if (totalFps > Integer.MAX_VALUE || fpQueues == null || fpQueues.size() != totalFps) {
+            throw new IllegalArgumentException("Fast path queues do not match worker topology");
+        }
         this.fpsPerLb = fpsPerLb;
         this.lbs = new ArrayList<>(numLbs);
         for (int lbId = 0; lbId < numLbs; lbId++) {
@@ -31,20 +40,34 @@ public class LbManager {
         System.out.println("[LBManager] Created " + numLbs + " load balancers, " + fpsPerLb + " FPs each");
     }
 
-    public void startAll() {
-        for (LoadBalancer lb : lbs) {
-            lb.start();
+    public void startAll() { startAll(null); }
+
+    void startAll(Thread.UncaughtExceptionHandler handler) {
+        startAll(handler, Thread::start);
+    }
+
+    synchronized void startAll(Thread.UncaughtExceptionHandler handler, Consumer<Thread> starter) {
+        if (lifecycleConsumed) throw new IllegalStateException("LbManager can only be started once");
+        lifecycleConsumed = true;
+        try {
+            for (LoadBalancer lb : lbs) {
+                lb.start(handler, starter);
+            }
+        } catch (Throwable failure) {
+            stopAll();
+            throw failure;
         }
     }
 
-    public void stopAll() {
+    public synchronized void stopAll() {
+        lifecycleConsumed = true;
         for (LoadBalancer lb : lbs) {
             lb.stop();
         }
     }
 
     public LoadBalancer getLBForPacket(FiveTuple tuple) {
-        int lbIndex = Math.floorMod(tuple.hashCode(), lbs.size());
+        int lbIndex = Math.floorMod(tuple.conversationKey().hashCode(), lbs.size());
         return lbs.get(lbIndex);
     }
 

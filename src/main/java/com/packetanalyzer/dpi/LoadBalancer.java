@@ -4,6 +4,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 
 /**
  * Load Balancer thread: receives packets from the reader and routes each flow
@@ -44,44 +45,55 @@ public class LoadBalancer {
         this.perFpCounts = new long[numFps];
     }
 
-    public void start() {
-        if (!running.compareAndSet(false, true)) {
-            return;
-        }
-        thread = new Thread(this::run, "DPI-LB-" + lbId);
-        thread.start();
-        System.out.println("[LB" + lbId + "] Started (serving FP" + fpStartId
-                + "-FP" + (fpStartId + numFps - 1) + ")");
+    public void start() { start(null); }
+
+    void start(Thread.UncaughtExceptionHandler failureHandler) {
+        start(failureHandler, Thread::start);
     }
 
-    public void stop() {
+    synchronized void start(Thread.UncaughtExceptionHandler failureHandler, Consumer<Thread> starter) {
+        if (thread != null || inputQueue.isShutdown()) {
+            throw new IllegalStateException("LoadBalancer can only be started once");
+        }
+        running.set(true);
+        try {
+            thread = new Thread(this::run, "DPI-LB-" + lbId);
+            thread.setUncaughtExceptionHandler(failureHandler);
+            starter.accept(thread);
+            System.out.println("[LB" + lbId + "] Started (serving FP" + fpStartId
+                    + "-FP" + (fpStartId + numFps - 1) + ")");
+        } catch (Throwable t) {
+            running.set(false);
+            inputQueue.shutdown();
+            if (thread != null && thread.isAlive()) {
+                OrderedOutput.join(thread);
+            }
+            throw t;
+        }
+    }
+
+    public synchronized void stop() {
+        inputQueue.shutdown();
         if (!running.compareAndSet(true, false)) {
             return;
         }
-        inputQueue.shutdown();
         if (thread != null) {
-            try {
-                thread.join();
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
+            OrderedOutput.join(thread);
         }
         System.out.println("[LB" + lbId + "] Stopped");
     }
 
     private void run() {
         while (running.get() || !inputQueue.empty()) {
+            if (Thread.currentThread().isInterrupted()) throw new IllegalStateException("Worker interrupted");
             Optional<PacketJob> jobOpt = inputQueue.popWithTimeout(100);
             if (jobOpt.isEmpty()) {
-                if (!running.get()) {
-                    break;
-                }
                 continue;
             }
             PacketJob job = jobOpt.get();
             packetsReceived.incrementAndGet();
 
-            int fpIndex = selectFP(job.getTuple());
+            int fpIndex = selectFP(job.getFlowKey());
             fpQueues.get(fpIndex).push(job);
 
             packetsDispatched.incrementAndGet();

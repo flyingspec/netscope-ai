@@ -21,6 +21,8 @@ public class ParsedPacket {
     private int destIpRaw;
     private int protocol;
     private int ttl;
+    private int icmpType = -1;
+    private int icmpCode = -1;
 
     // Transport layer
     private boolean hasTcp;
@@ -75,6 +77,11 @@ public class ParsedPacket {
 
     public int getProtocol() { return protocol; }
     public void setProtocol(int protocol) { this.protocol = protocol; }
+
+    public int getIcmpType() { return icmpType; }
+    public void setIcmpType(int icmpType) { this.icmpType = icmpType; }
+    public int getIcmpCode() { return icmpCode; }
+    public void setIcmpCode(int icmpCode) { this.icmpCode = icmpCode; }
 
     public int getTtl() { return ttl; }
     public void setTtl(int ttl) { this.ttl = ttl; }

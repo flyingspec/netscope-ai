@@ -1,14 +1,16 @@
 package com.packetanalyzer.dpi;
 
-import com.packetanalyzer.parser.PacketParser;
 import com.packetanalyzer.parser.ParsedPacket;
-import com.packetanalyzer.pcap.PcapGlobalHeader;
+import com.packetanalyzer.pcap.FilteredCapture;
 import com.packetanalyzer.pcap.PcapReader;
 import com.packetanalyzer.pcap.PcapWriter;
 import com.packetanalyzer.pcap.RawPacket;
 
-import java.util.Optional;
+import java.io.UncheckedIOException;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
+import java.util.function.UnaryOperator;
 
 /**
  * Main multi-threaded Deep Packet Inspection (DPI) engine orchestrator:
@@ -19,18 +21,46 @@ public class DpiEngine {
     public static class Config {
         private int numLoadBalancers = 2;
         private int fpsPerLb = 2;
+        private int flowLimit = ConnectionTracker.DEFAULT_LIMIT;
+        public int getFlowLimit() { return flowLimit; }
+        public void setFlowLimit(int limit) {
+            if (limit < 1) throw new IllegalArgumentException("Positive flow limit required");
+            flowLimit = limit;
+        }
+
         private int queueSize = 10_000;
         private String rulesFile = "";
         private boolean verbose = false;
 
         public int getNumLoadBalancers() { return numLoadBalancers; }
-        public void setNumLoadBalancers(int numLoadBalancers) { this.numLoadBalancers = numLoadBalancers; }
+        public void setNumLoadBalancers(int numLoadBalancers) {
+            if (numLoadBalancers < 1) {
+                throw new IllegalArgumentException("Positive load balancer count required");
+            }
+            if ((long) numLoadBalancers * fpsPerLb > Integer.MAX_VALUE) {
+                throw new IllegalArgumentException("Worker count exceeds integer range");
+            }
+            this.numLoadBalancers = numLoadBalancers;
+        }
 
         public int getFpsPerLb() { return fpsPerLb; }
-        public void setFpsPerLb(int fpsPerLb) { this.fpsPerLb = fpsPerLb; }
+        public void setFpsPerLb(int fpsPerLb) {
+            if (fpsPerLb < 1) {
+                throw new IllegalArgumentException("Positive fast path count per LB required");
+            }
+            if ((long) numLoadBalancers * fpsPerLb > Integer.MAX_VALUE) {
+                throw new IllegalArgumentException("Worker count exceeds integer range");
+            }
+            this.fpsPerLb = fpsPerLb;
+        }
 
         public int getQueueSize() { return queueSize; }
-        public void setQueueSize(int queueSize) { this.queueSize = queueSize; }
+        public void setQueueSize(int queueSize) {
+            if (queueSize < 1) {
+                throw new IllegalArgumentException("Positive queue size required");
+            }
+            this.queueSize = queueSize;
+        }
 
         public String getRulesFile() { return rulesFile; }
         public void setRulesFile(String rulesFile) { this.rulesFile = rulesFile == null ? "" : rulesFile; }
@@ -40,25 +70,45 @@ public class DpiEngine {
     }
 
     private final Config config;
-    private RuleManager ruleManager;
+    private final int queueSize;
+    private volatile RuleManager ruleManager = new RuleManager();
+    private volatile boolean ownedPolicyUnavailable;
+    private boolean externalRuleManager;
     private GlobalConnectionTable globalConnTable;
     private FpManager fpManager;
     private LbManager lbManager;
 
-    private final ThreadSafeQueue<PacketJob> outputQueue;
-    private Thread outputThread;
+    private final OrderedOutput output;
+    private final Object lifecycleLock = new Object();
     private Thread readerThread;
-    private final PcapWriter pcapWriter = new PcapWriter();
+    private Consumer<Thread> threadStarter = Thread::start;
+    private UnaryOperator<PcapWriter> writerWrapper = UnaryOperator.identity();
 
     private final DpiStats stats = new DpiStats();
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicBoolean processingComplete = new AtomicBoolean(false);
+    private final AtomicBoolean captureInProgress = new AtomicBoolean(false);
+    private boolean lifecycleConsumed = false;
+    private String initializedRulesFile;
 
     public DpiEngine(Config config) {
+        if (config == null) {
+            throw new IllegalArgumentException("Config must not be null");
+        }
+        int numLbs = config.getNumLoadBalancers();
+        int fpsPerLb = config.getFpsPerLb();
+        if (numLbs < 1 || fpsPerLb < 1 || config.getFlowLimit() < 1 || config.getQueueSize() < 1) {
+            throw new IllegalArgumentException("Worker, flow-limit, and queue counts must be positive");
+        }
+        long totalWorkers = (long) numLbs * fpsPerLb;
+        if (totalWorkers > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("Worker count exceeds integer range");
+        }
         this.config = config;
-        this.outputQueue = new ThreadSafeQueue<>(config.getQueueSize());
+        this.queueSize = config.getQueueSize();
+        this.output = new OrderedOutput(queueSize, stats);
 
-        int totalFps = config.getNumLoadBalancers() * config.getFpsPerLb();
+        int totalFps = (int) totalWorkers;
         System.out.println();
         System.out.println("╔══════════════════════════════════════════════════════════════╗");
         System.out.println("║                    DPI ENGINE v1.0                           ║");
@@ -72,59 +122,125 @@ public class DpiEngine {
     }
 
     public boolean initialize() {
-        ruleManager = new RuleManager();
-
-        if (!config.getRulesFile().isEmpty()) {
-            ruleManager.loadRules(config.getRulesFile());
+        synchronized (lifecycleLock) {
+            if (captureInProgress.get() || running.get()) {
+                System.err.println("[DPIEngine] Cannot initialize while capture is active");
+                return false;
+            }
+            if (lifecycleConsumed) {
+                throw new IllegalStateException("DpiEngine cannot be reinitialized after capture lifecycle has started");
+            }
+            return initializeLocked();
         }
+    }
 
+    private boolean initializeLocked() {
+        fpManager = null;
+        lbManager = null;
+        globalConnTable = null;
+        initializedRulesFile = null;
+
+        ownedPolicyUnavailable = !externalRuleManager;
         int totalFps = config.getNumLoadBalancers() * config.getFpsPerLb();
-        fpManager = new FpManager(totalFps, ruleManager, this::handleOutput, config.getQueueSize());
-        lbManager = new LbManager(config.getNumLoadBalancers(), config.getFpsPerLb(),
-                fpManager.getQueues(), config.getQueueSize());
-
-        globalConnTable = new GlobalConnectionTable(totalFps);
+        FpManager nextFps = new FpManager(totalFps, ruleManager, output::complete, queueSize, config.getFlowLimit());
+        LbManager nextLbs = new LbManager(config.getNumLoadBalancers(), config.getFpsPerLb(), nextFps.getQueues(), queueSize);
+        GlobalConnectionTable nextTable = new GlobalConnectionTable(totalFps);
         for (int i = 0; i < totalFps; i++) {
-            globalConnTable.registerTracker(i, fpManager.getFP(i).getConnectionTracker());
+            nextTable.registerTracker(i, nextFps.getFP(i).getConnectionTracker());
         }
 
+        String rulesFile = config.getRulesFile();
+        boolean loaded = externalRuleManager
+                ? rulesFile.isEmpty() || ruleManager.loadRules(rulesFile)
+                : ruleManager.replaceConfiguredRules(rulesFile);
+        if (!loaded) {
+            System.err.println("[DPIEngine] Failed to load rules file: " + rulesFile);
+            return false;
+        }
+        fpManager = nextFps;
+        lbManager = nextLbs;
+        globalConnTable = nextTable;
+        ownedPolicyUnavailable = false;
+        initializedRulesFile = rulesFile;
         System.out.println("[DPIEngine] Initialized successfully");
         return true;
     }
 
-    public void start() {
-        if (!running.compareAndSet(false, true)) {
-            return;
+    void setThreadStarter(Consumer<Thread> threadStarter) {
+        this.threadStarter = threadStarter == null ? Thread::start : threadStarter;
+    }
+
+    void setRuleManager(RuleManager ruleManager) {
+        synchronized (lifecycleLock) {
+            if (captureInProgress.get() || lifecycleConsumed) {
+                throw new IllegalStateException("Cannot replace policy after capture ownership begins");
+            }
+            fpManager = null;
+            lbManager = null;
+            globalConnTable = null;
+            this.ruleManager = ruleManager == null ? new RuleManager() : ruleManager;
+            this.externalRuleManager = ruleManager != null;
+            ownedPolicyUnavailable = false;
         }
+    }
+    void setWriterWrapper(UnaryOperator<PcapWriter> writerWrapper) {
+        this.writerWrapper = writerWrapper == null ? UnaryOperator.identity() : writerWrapper;
+    }
+    Thread getReaderThread() { return readerThread; }
+    FpManager getFpManager() { return fpManager; }
+    LbManager getLbManager() { return lbManager; }
+    boolean isCaptureInProgress() { return captureInProgress.get(); }
+
+    public void start() {
+        synchronized (lifecycleLock) {
+            if (running.get()) throw new IllegalStateException("DpiEngine already started");
+            if (captureInProgress.get()) {
+                System.err.println("[DPIEngine] Cannot start while capture is in progress");
+                return;
+            }
+            if (lifecycleConsumed) {
+                throw new IllegalStateException("DpiEngine cannot be restarted after capture lifecycle has started");
+            }
+            if (fpManager == null || lbManager == null) {
+                throw new IllegalStateException("DpiEngine is not initialized");
+            }
+            startLocked();
+        }
+    }
+
+    private void startLocked() {
+        if (lifecycleConsumed) throw new IllegalStateException("DpiEngine already started");
+        lifecycleConsumed = true;
+        running.set(true);
         processingComplete.set(false);
-
-        outputThread = new Thread(this::outputThreadFunc, "DPI-Output");
-        outputThread.start();
-
-        fpManager.startAll();
-        lbManager.startAll();
-
+        try {
+            fpManager.startAll(output, threadStarter);
+            lbManager.startAll(output, threadStarter);
+        } catch (Throwable t) {
+            output.fail(t);
+            stop();
+            throw t;
+        }
         System.out.println("[DPIEngine] All threads started");
     }
 
     public void stop() {
-        if (!running.compareAndSet(true, false)) {
-            return;
-        }
+        synchronized (lifecycleLock) {
+            if (!running.compareAndSet(true, false)) {
+                return;
+            }
 
-        if (lbManager != null) {
-            lbManager.stopAll();
-        }
-        if (fpManager != null) {
-            fpManager.stopAll();
-        }
-
-        outputQueue.shutdown();
-        if (outputThread != null) {
-            try {
-                outputThread.join();
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
+            if (readerThread != null && readerThread.isAlive()) {
+                output.fail(new IllegalStateException("Stopped during capture"));
+            }
+            if (lbManager != null) {
+                lbManager.stopAll();
+            }
+            if (fpManager != null) {
+                fpManager.stopAll();
+            }
+            if (readerThread != null && readerThread.isAlive()) {
+                OrderedOutput.join(readerThread);
             }
         }
 
@@ -132,196 +248,187 @@ public class DpiEngine {
     }
 
     public void waitForCompletion() {
-        if (readerThread != null) {
-            try {
-                readerThread.join();
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
+        Thread reader;
+        synchronized (lifecycleLock) {
+            reader = readerThread;
+        }
+        if (reader != null) {
+            OrderedOutput.join(reader);
         }
 
-        // Wait for LB, FP, and output queues to drain cleanly
-        long deadline = System.currentTimeMillis() + 5_000;
-        while (System.currentTimeMillis() < deadline) {
-            boolean lbDone = lbManager == null || lbManager.allQueuesEmpty();
-            boolean fpDone = fpManager == null || fpManager.allQueuesEmpty();
-            boolean outDone = outputQueue.empty();
-            if (lbDone && fpDone && outDone) {
-                break;
-            }
-            try {
-                Thread.sleep(20);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                break;
-            }
-        }
-        try {
-            Thread.sleep(100);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
+        stop();
         processingComplete.set(true);
     }
 
     public boolean processFile(String inputFile, String outputFile) {
-        System.out.println("\n[DPIEngine] Processing: " + inputFile);
-        System.out.println("[DPIEngine] Output to:  " + outputFile + "\n");
-
-        if (ruleManager == null && !initialize()) {
+        if (!captureInProgress.compareAndSet(false, true)) {
+            System.err.println("[DPIEngine] Capture already in progress");
             return false;
         }
-
-        if (!pcapWriter.open(outputFile)) {
-            System.err.println("[DPIEngine] Error: Cannot open output file");
-            return false;
-        }
-
-        start();
-
-        readerThread = new Thread(() -> readerThreadFunc(inputFile), "DPI-Reader");
-        readerThread.start();
-
-        waitForCompletion();
-        stop();
-        pcapWriter.close();
-
-        System.out.print(generateReport());
-        System.out.print(fpManager.generateClassificationReport());
-
-        return true;
-    }
-
-    private void readerThreadFunc(String inputFile) {
-        try (PcapReader reader = new PcapReader()) {
-            if (!reader.open(inputFile)) {
-                System.err.println("[Reader] Error: Cannot open input file");
-                return;
+        try {
+            synchronized (lifecycleLock) {
+                if (lifecycleConsumed) {
+                    throw new IllegalStateException(
+                            "DpiEngine instance can process only one capture; create a new instance");
+                }
+                if (running.get()) {
+                    System.err.println("[DPIEngine] Engine is already running");
+                    return false;
+                }
+                if ((fpManager == null || !Objects.equals(initializedRulesFile, config.getRulesFile()))
+                        && !initializeLocked()) {
+                    return false;
+                }
             }
 
-            writeOutputHeader(reader.getGlobalHeader());
+            System.out.println("\n[DPIEngine] Processing: " + inputFile);
+            System.out.println("[DPIEngine] Output to:  " + outputFile + "\n");
 
+            boolean published = FilteredCapture.process(inputFile, outputFile, (reader, writer) -> {
+                output.open(writerWrapper.apply(writer));
+                Error pendingError = null;
+                try {
+                    synchronized (lifecycleLock) {
+                        startLocked();
+                        readerThread = new Thread(() -> readerThreadFunc(reader), "DPI-Reader");
+                        readerThread.setUncaughtExceptionHandler(output);
+                        threadStarter.accept(readerThread);
+                    }
+                    waitForCompletion();
+                } catch (RuntimeException t) {
+                    output.fail(t);
+                    stop();
+                } catch (Error e) {
+                    output.fail(e);
+                    stop();
+                    pendingError = e;
+                }
+                for (int i = 0; i < fpManager.getNumFPs(); i++) {
+                    ConnectionTracker tracker = fpManager.getFP(i).getConnectionTracker();
+                    tracker.finishCapture(stats.getCaptureMicros());
+                    stats.addRetention(tracker.getStats());
+                }
+                stats.activeConnections.set(fpManager.getAggregatedStats().totalConnections());
+                if (Thread.currentThread().isInterrupted()) output.fail(new InterruptedException());
+                boolean success = output.finish();
+                if (pendingError != null) {
+                    throw pendingError;
+                }
+                System.out.print(processingReport());
+                if (config.isVerbose()) {
+                    for (int i = 0; i < fpManager.getNumFPs(); i++) {
+                        ConnectionTracker tracker = fpManager.getFP(i).getConnectionTracker();
+                        tracker.forEach(conn -> System.out.println(conn.report(tracker.getFpId())));
+                    }
+                }
+                System.out.print(fpManager.generateClassificationReport());
+                return stats.allRecordsAccountedFor() && success;
+            });
+            stats.recordPublication(published);
+            System.out.println("Published records: " + stats.getPublishedRecords());
+            return published;
+        } finally {
+            captureInProgress.set(false);
+        }
+    }
+
+    private void readerThreadFunc(PcapReader reader) {
+        try {
             long packetId = 0;
             System.out.println("[Reader] Starting packet processing...");
 
             RawPacket raw;
             while ((raw = reader.readNextPacket()) != null) {
-                ParsedPacket parsed = PacketParser.parse(raw);
+                ParsedPacket parsed = stats.parseForFiltering(raw, reader.isEthernet());
                 if (parsed == null) {
                     continue;
                 }
-                if (!parsed.isHasIp() || (!parsed.isHasTcp() && !parsed.isHasUdp())) {
-                    continue;
-                }
-
-                PacketJob job = PacketJob.fromParsed(raw, parsed, packetId++);
-
-                stats.totalPackets.incrementAndGet();
-                stats.totalBytes.addAndGet(raw.getData().length);
-                if (parsed.isHasTcp()) {
-                    stats.tcpPackets.incrementAndGet();
-                } else if (parsed.isHasUdp()) {
-                    stats.udpPackets.incrementAndGet();
-                }
-
-                LoadBalancer lb = lbManager.getLBForPacket(job.getTuple());
+                if (!output.admit()) break;
+                PacketJob job = PacketJob.fromParsed(raw, parsed, packetId++, stats.getCaptureMicros());
+                LoadBalancer lb = lbManager.getLBForPacket(job.getFlowKey());
                 lb.getInputQueue().push(job);
             }
 
-            System.out.println("[Reader] Finished reading " + packetId + " packets");
+            System.out.println("[Reader] Finished reading " + stats.totalPackets.get() + " packets");
+        } catch (UncheckedIOException e) {
+            stats.recordReadErrors.incrementAndGet();
+            System.err.println(e.getMessage());
         }
-    }
-
-    private void outputThreadFunc() {
-        while (running.get() || !outputQueue.empty()) {
-            Optional<PacketJob> jobOpt = outputQueue.popWithTimeout(100);
-            if (jobOpt.isPresent()) {
-                writeOutputPacket(jobOpt.get());
-            } else if (!running.get()) {
-                break;
-            }
-        }
-    }
-
-    private void handleOutput(PacketJob job, PacketAction action) {
-        if (action == PacketAction.DROP) {
-            stats.droppedPackets.incrementAndGet();
-            return;
-        }
-        stats.forwardedPackets.incrementAndGet();
-        outputQueue.push(job);
-    }
-
-    private boolean writeOutputHeader(PcapGlobalHeader header) {
-        return pcapWriter.writeGlobalHeader(header);
-    }
-
-    private void writeOutputPacket(PacketJob job) {
-        pcapWriter.writePacket(job.getTsSec(), job.getTsUsec(), job.getData());
     }
 
     // ========== Rule Management API ==========
 
     public void blockIP(String ip) {
-        if (ruleManager != null) ruleManager.blockIP(ip);
+        ruleManager.blockIP(ip);
     }
 
     public void unblockIP(String ip) {
-        if (ruleManager != null) ruleManager.unblockIP(ip);
+        ruleManager.unblockIP(ip);
+    }
+
+    public void blockPort(int port) {
+        ruleManager.blockPort(port);
+    }
+
+    public void unblockPort(int port) {
+        ruleManager.unblockPort(port);
     }
 
     public void blockApp(AppType app) {
-        if (ruleManager != null) ruleManager.blockApp(app);
+        ruleManager.blockApp(Objects.requireNonNull(app));
     }
 
     public void blockApp(String appName) {
-        Optional<AppType> app = AppType.fromString(appName);
-        if (app.isPresent()) {
-            blockApp(app.get());
-        } else {
-            System.err.println("[DPIEngine] Unknown app: " + appName);
-        }
+        blockApp(AppType.fromString(appName).orElseThrow(
+                () -> new IllegalArgumentException("Unknown app: " + appName)));
     }
 
     public void unblockApp(AppType app) {
-        if (ruleManager != null) ruleManager.unblockApp(app);
+        ruleManager.unblockApp(Objects.requireNonNull(app));
     }
 
     public void unblockApp(String appName) {
-        AppType.fromString(appName).ifPresent(this::unblockApp);
+        unblockApp(AppType.fromString(appName).orElseThrow(
+                () -> new IllegalArgumentException("Unknown app: " + appName)));
     }
 
     public void blockDomain(String domain) {
-        if (ruleManager != null) ruleManager.blockDomain(domain);
+        ruleManager.blockDomain(domain);
     }
 
     public void unblockDomain(String domain) {
-        if (ruleManager != null) ruleManager.unblockDomain(domain);
+        if (!RuleManager.isValidDomainRule(domain)) throw new IllegalArgumentException("Invalid domain: " + domain);
+        ruleManager.unblockDomain(domain);
     }
 
     public boolean loadRules(String filename) {
-        return ruleManager != null && ruleManager.loadRules(filename);
+        return ruleManager.loadRules(filename);
     }
 
     public boolean saveRules(String filename) {
-        return ruleManager != null && ruleManager.saveRules(filename);
+        return ruleManager.saveRules(filename);
     }
 
     // ========== Reporting ==========
 
     public String generateReport() {
+        return processingReport() + "Published records: " + stats.getPublishedRecords() + "\n";
+    }
+
+    private String processingReport() {
         StringBuilder sb = new StringBuilder();
         sb.append("\n╔══════════════════════════════════════════════════════════════╗\n");
         sb.append("║                    DPI ENGINE STATISTICS                     ║\n");
         sb.append("╠══════════════════════════════════════════════════════════════╣\n");
         sb.append("║ PACKET STATISTICS                                            ║\n");
         sb.append(String.format("║   Total Packets:      %12d                           ║%n", stats.totalPackets.get()));
+        sb.append(stats.inputReport());
         sb.append(String.format("║   Total Bytes:        %12d                           ║%n", stats.totalBytes.get()));
         sb.append(String.format("║   TCP Packets:        %12d                           ║%n", stats.tcpPackets.get()));
         sb.append(String.format("║   UDP Packets:        %12d                           ║%n", stats.udpPackets.get()));
         sb.append("╠══════════════════════════════════════════════════════════════╣\n");
         sb.append("║ FILTERING STATISTICS                                         ║\n");
-        sb.append(String.format("║   Forwarded:          %12d                           ║%n", stats.forwardedPackets.get()));
+        sb.append(String.format("║   Writer-accepted records: %7d                           ║%n", stats.writerAcceptedRecords.get()));
         sb.append(String.format("║   Dropped/Blocked:    %12d                           ║%n", stats.droppedPackets.get()));
 
         long total = stats.totalPackets.get();
@@ -343,13 +450,14 @@ public class DpiEngine {
             sb.append("╠══════════════════════════════════════════════════════════════╣\n");
             sb.append("║ FAST PATH STATISTICS                                         ║\n");
             sb.append(String.format("║   FP Processed:       %12d                           ║%n", fpStats.totalProcessed()));
-            sb.append(String.format("║   FP Forwarded:       %12d                           ║%n", fpStats.totalForwarded()));
-            sb.append(String.format("║   FP Dropped:         %12d                           ║%n", fpStats.totalDropped()));
+            sb.append(String.format("║   FP forward decisions: %10d                           ║%n", fpStats.totalForwardDecisions()));
+            sb.append(String.format("║   FP drop decisions:    %10d                           ║%n", fpStats.totalDropDecisions()));
             sb.append(String.format("║   Active Connections: %12d                           ║%n", fpStats.totalConnections()));
         }
 
-        if (ruleManager != null) {
-            RuleManager.RuleStats ruleStats = ruleManager.getStats();
+        RuleManager availablePolicy = getRuleManager();
+        if (availablePolicy != null) {
+            RuleManager.RuleStats ruleStats = availablePolicy.getStats();
             sb.append("╠══════════════════════════════════════════════════════════════╣\n");
             sb.append("║ BLOCKING RULES                                               ║\n");
             sb.append(String.format("║   Blocked IPs:        %12d                           ║%n", ruleStats.blockedIps()));
@@ -373,14 +481,20 @@ public class DpiEngine {
     public void printStatus() {
         System.out.println("\n--- Live Status ---");
         System.out.println("Packets: " + stats.totalPackets.get()
-                + " | Forwarded: " + stats.forwardedPackets.get()
+                + " | Writer-accepted records: " + stats.writerAcceptedRecords.get()
                 + " | Dropped: " + stats.droppedPackets.get());
         if (fpManager != null) {
             System.out.println("Connections: " + fpManager.getAggregatedStats().totalConnections());
         }
     }
 
-    public RuleManager getRuleManager() { return ruleManager; }
+    /**
+     * Returns the policy manager, or null while the engine-owned policy is unavailable.
+     * Rule-management methods can still edit retained programmatic rules for a later retry.
+     */
+    public RuleManager getRuleManager() {
+        return ownedPolicyUnavailable ? null : ruleManager;
+    }
     public Config getConfig() { return config; }
     public boolean isRunning() { return running.get(); }
     public boolean isProcessingComplete() { return processingComplete.get(); }

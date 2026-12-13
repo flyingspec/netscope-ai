@@ -17,9 +17,14 @@ public final class SimpleSniMain {
     private SimpleSniMain() {}
 
     public static void main(String[] args) {
-        if (args.length < 1) {
+        if (DpiArguments.help(args)) {
+            System.out.println("Usage: java com.packetanalyzer.cli.SimpleSniMain <pcap_file>");
+            return;
+        }
+        if (args.length != 1 || !DpiArguments.isPathArgument(args[0])) {
             System.err.println("Usage: java com.packetanalyzer.cli.SimpleSniMain <pcap_file>");
-            System.exit(1);
+            System.exit(2);
+            return;
         }
 
         try (PcapReader reader = new PcapReader()) {
@@ -34,7 +39,7 @@ public final class SimpleSniMain {
             RawPacket raw;
             while ((raw = reader.readNextPacket()) != null) {
                 count++;
-                ParsedPacket parsed = PacketParser.parse(raw);
+                ParsedPacket parsed = reader.isEthernet() ? PacketParser.parse(raw) : null;
                 if (parsed == null || !parsed.isHasIp()) {
                     continue;
                 }
@@ -56,6 +61,9 @@ public final class SimpleSniMain {
 
             System.out.println("\nTotal packets: " + count);
             System.out.println("SNI extracted: " + tlsCount);
+        } catch (java.io.UncheckedIOException e) {
+            System.err.println(e.getMessage());
+            System.exit(1);
         }
     }
 }

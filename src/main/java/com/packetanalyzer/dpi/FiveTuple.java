@@ -33,6 +33,12 @@ public final class FiveTuple {
         return new FiveTuple(dstIp, srcIp, dstPort, srcPort, protocol);
     }
 
+    /** Key shared by both directions, ordered by unsigned packed IPv4 value and then port. */
+    public FiveTuple conversationKey() {
+        int order = Integer.compareUnsigned(srcIp, dstIp);
+        return order < 0 || (order == 0 && srcPort <= dstPort) ? this : reverse();
+    }
+
     @Override
     public boolean equals(Object o) {
         if (this == o) return true;

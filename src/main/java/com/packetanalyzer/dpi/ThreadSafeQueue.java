@@ -23,6 +23,7 @@ public class ThreadSafeQueue<T> {
     }
 
     public ThreadSafeQueue(int maxSize) {
+        if (maxSize < 1) throw new IllegalArgumentException("Positive capacity required");
         this.maxSize = maxSize;
     }
 
@@ -34,11 +35,11 @@ public class ThreadSafeQueue<T> {
                     notFull.await();
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
-                    return;
+                    throw new IllegalStateException("Interrupted during queue insertion", e);
                 }
             }
             if (shutdown) {
-                return;
+                throw new IllegalStateException("Queue closed during insertion");
             }
             queue.addLast(item);
             notEmpty.signal();

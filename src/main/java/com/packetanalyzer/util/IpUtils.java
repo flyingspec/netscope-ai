@@ -34,6 +34,41 @@ public final class IpUtils {
     }
 
     /**
+     * Parses a strict dotted-quad IPv4 string into a packed 32-bit int.
+     *
+     * @throws IllegalArgumentException if {@code ip} is not four 0-255 decimal octets
+     */
+    public static int parseStrictIp(String ip) {
+        if (ip == null || ip.isEmpty()) {
+            throw new IllegalArgumentException("Invalid IPv4 address: " + ip);
+        }
+        String[] octets = ip.split("\\.", -1);
+        if (octets.length != 4) {
+            throw new IllegalArgumentException("Invalid IPv4 address: " + ip);
+        }
+        int result = 0;
+        for (int i = 0; i < 4; i++) {
+            String octet = octets[i];
+            if (octet.isEmpty() || octet.length() > 3 || (octet.length() > 1 && octet.charAt(0) == '0')) {
+                throw new IllegalArgumentException("Invalid IPv4 address: " + ip);
+            }
+            int value = 0;
+            for (int j = 0; j < octet.length(); j++) {
+                char c = octet.charAt(j);
+                if (c < '0' || c > '9') {
+                    throw new IllegalArgumentException("Invalid IPv4 address: " + ip);
+                }
+                value = value * 10 + (c - '0');
+            }
+            if (value > 255) {
+                throw new IllegalArgumentException("Invalid IPv4 address: " + ip);
+            }
+            result |= value << (i * 8);
+        }
+        return result;
+    }
+
+    /**
      * Reads 4 bytes from a byte array at the given offset into a packed 32-bit IPv4 int.
      */
     public static int readIpBytes(byte[] data, int offset) {
