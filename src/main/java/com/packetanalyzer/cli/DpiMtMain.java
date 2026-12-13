@@ -25,6 +25,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
+import java.util.function.UnaryOperator;
 
 /**
  * Multi-threaded DPI Engine v2.0 CLI (Reader -> Load Balancers -> Fast Paths -> Output).
@@ -50,6 +52,8 @@ public final class DpiMtMain {
         private final ThreadSafeQueue<PacketJob> inputQueue;
         private final ConnectionTracker flows;
         private final AtomicBoolean running = new AtomicBoolean(false);
+        private long forwardDecisions;
+        private long dropDecisions;
         private final AtomicLong processed = new AtomicLong(0);
         private Thread thread;
 
@@ -63,15 +67,26 @@ public final class DpiMtMain {
             thread.setUncaughtExceptionHandler(output);
         }
 
-        void start() {
+        void start(Consumer<Thread> starter) {
             running.set(true);
-            thread.start();
+            try {
+                starter.accept(thread);
+            } catch (Throwable t) {
+                running.set(false);
+                inputQueue.shutdown();
+                if (thread != null && thread.isAlive()) {
+                    OrderedOutput.join(thread);
+                }
+                throw t;
+            }
         }
 
         void stop() {
             running.set(false);
             inputQueue.shutdown();
-            OrderedOutput.join(thread);
+            if (thread != null) {
+                OrderedOutput.join(thread);
+            }
         }
 
         ThreadSafeQueue<PacketJob> queue() { return inputQueue; }
@@ -91,13 +106,22 @@ public final class DpiMtMain {
                 ProtocolInspector.inspect(pkt, flow, flows);
                 boolean drop = flow.getAction() == PacketAction.DROP;
                 if (!drop) {
-                    var reason = rules.shouldBlock(pkt.getTuple().getSrcIp(), pkt.getTuple().getDstPort(),
-                            flow.getAppType(), flow.getSni());
+                    var reason = rules.shouldBlockPacket(pkt.getTuple().getSrcIp(), pkt.getTuple().getDstPort(),
+                            flow.getAppType(), flow.getSni(), flow.consumePacketHosts());
                     drop = reason.isPresent();
-                    if (drop && reason.get().appliesToConversation()) flows.blockConnection(flow);
+                    if (drop) {
+                        var br = reason.get();
+                        RuleManager.applyMatchedRuleMetadata(flow, br);
+                        if (br.appliesToConversation()) flows.blockConnection(flow);
+                        else flows.recordBlockedPacket(flow);
+                    }
+                } else {
+                    flow.consumePacketHosts();
                 }
                 stats.recordApp(flow.getAppType());
 
+                if (drop) dropDecisions++;
+                else forwardDecisions++;
                 output.complete(pkt, drop ? PacketAction.DROP : PacketAction.FORWARD);
             }
         }
@@ -118,15 +142,26 @@ public final class DpiMtMain {
             thread.setUncaughtExceptionHandler(output);
         }
 
-        void start() {
+        void start(Consumer<Thread> starter) {
             running.set(true);
-            thread.start();
+            try {
+                starter.accept(thread);
+            } catch (Throwable t) {
+                running.set(false);
+                inputQueue.shutdown();
+                if (thread != null && thread.isAlive()) {
+                    OrderedOutput.join(thread);
+                }
+                throw t;
+            }
         }
 
         void stop() {
             running.set(false);
             inputQueue.shutdown();
-            OrderedOutput.join(thread);
+            if (thread != null) {
+                OrderedOutput.join(thread);
+            }
         }
 
         ThreadSafeQueue<PacketJob> queue() { return inputQueue; }
@@ -149,20 +184,59 @@ public final class DpiMtMain {
     }
 
     private final boolean verbose;
-    private final RuleManager rules = new RuleManager();
+    private final RuleManager rules;
     private final MtStats stats = new MtStats();
     private final OrderedOutput output;
     private final List<FastPathWorker> fps = new ArrayList<>();
     private final List<LoadBalancerWorker> lbs = new ArrayList<>();
+    private final AtomicBoolean captureInProgress = new AtomicBoolean(false);
+    private volatile boolean lifecycleConsumed = false;
+    private Consumer<Thread> threadStarter = Thread::start;
+    private UnaryOperator<PcapWriter> writerWrapper = UnaryOperator.identity();
 
     public DpiMtMain(int numLbs, int fpsPerLb) {
         this(numLbs, fpsPerLb, false, ConnectionTracker.DEFAULT_LIMIT, 10_000);
     }
 
+    DpiMtMain(int numLbs, int fpsPerLb, Consumer<Thread> threadStarter) {
+        this(numLbs, fpsPerLb, false, ConnectionTracker.DEFAULT_LIMIT, 10_000, new RuleManager());
+        this.threadStarter = threadStarter == null ? Thread::start : threadStarter;
+    }
+
+    DpiMtMain(int numLbs, int fpsPerLb, int capacity, RuleManager customRules,
+              UnaryOperator<PcapWriter> writerWrapper, Consumer<Thread> threadStarter) {
+        this(numLbs, fpsPerLb, false, ConnectionTracker.DEFAULT_LIMIT, capacity, customRules);
+        this.writerWrapper = writerWrapper == null ? UnaryOperator.identity() : writerWrapper;
+        this.threadStarter = threadStarter == null ? Thread::start : threadStarter;
+    }
+
+    DpiStats getStats() { return stats; }
+
+    boolean allQueuesShutdown() {
+        return lbs.stream().allMatch(lb -> lb.queue().isShutdown())
+                && fps.stream().allMatch(fp -> fp.queue().isShutdown());
+    }
+
+    long totalBlockedConnections() {
+        return fps.stream().mapToLong(fp -> fp.flows.getStats().blockedConnections()).sum();
+    }
+
     private DpiMtMain(int numLbs, int fpsPerLb, boolean verbose, int flowLimit, int capacity) {
+        this(numLbs, fpsPerLb, verbose, flowLimit, capacity, new RuleManager());
+    }
+
+    private DpiMtMain(int numLbs, int fpsPerLb, boolean verbose, int flowLimit, int capacity, RuleManager rules) {
+        if (numLbs < 1 || fpsPerLb < 1 || flowLimit < 1 || capacity < 1) {
+            throw new IllegalArgumentException("Worker, flow-limit, and queue counts must be positive");
+        }
+        long totalWorkers = (long) numLbs * fpsPerLb;
+        if (totalWorkers > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("Worker count exceeds integer range");
+        }
+        this.rules = rules == null ? new RuleManager() : rules;
         output = new OrderedOutput(capacity, stats);
         this.verbose = verbose;
-        int totalFps = numLbs * fpsPerLb;
+        int totalFps = (int) totalWorkers;
         System.out.println();
         System.out.println("╔══════════════════════════════════════════════════════════════╗");
         System.out.println("║              DPI ENGINE v2.0 (Multi-threaded)                ║");
@@ -172,7 +246,7 @@ public final class DpiMtMain {
         System.out.println("╚══════════════════════════════════════════════════════════════╝\n");
 
         for (int i = 0; i < totalFps; i++) {
-            fps.add(new FastPathWorker(i, rules, stats, output, flowLimit, capacity));
+            fps.add(new FastPathWorker(i, this.rules, stats, output, flowLimit, capacity));
         }
 
         for (int lb = 0; lb < numLbs; lb++) {
@@ -182,15 +256,32 @@ public final class DpiMtMain {
     }
 
     public boolean process(String inputFile, String outputFile) {
-        return FilteredCapture.process(inputFile, outputFile, this::filter);
+        if (!captureInProgress.compareAndSet(false, true)) {
+            System.err.println("[DpiMtMain] Capture already in progress");
+            return false;
+        }
+        try {
+            if (lifecycleConsumed) {
+                throw new IllegalStateException(
+                        "DpiMtMain instance can process only one capture; create a new instance");
+            }
+            boolean published = FilteredCapture.process(inputFile, outputFile, this::filter);
+            stats.recordPublication(published);
+            System.out.println("Published records: " + stats.getPublishedRecords());
+            return published;
+        } finally {
+            captureInProgress.set(false);
+        }
     }
 
     private boolean filter(PcapReader reader, PcapWriter writer) {
-        output.open(writer);
-        for (FastPathWorker fp : fps) fp.start();
-        for (LoadBalancerWorker lb : lbs) lb.start();
-
+        output.open(writerWrapper.apply(writer));
+        lifecycleConsumed = true;
+        Error pendingError = null;
         try {
+            for (FastPathWorker fp : fps) fp.start(threadStarter);
+            for (LoadBalancerWorker lb : lbs) lb.start(threadStarter);
+
             System.out.println("[Reader] Processing packets...");
             long pktId = 0;
             RawPacket raw;
@@ -211,6 +302,9 @@ public final class DpiMtMain {
             System.err.println(e.getMessage());
         } catch (RuntimeException e) {
             output.fail(e);
+        } catch (Error e) {
+            output.fail(e);
+            pendingError = e;
         }
 
         for (LoadBalancerWorker lb : lbs) lb.stop();
@@ -223,6 +317,9 @@ public final class DpiMtMain {
             stats.addRetention(fp.flows.getStats());
         }
         stats.activeConnections.set(fps.stream().mapToLong(fp -> fp.flows.getActiveCount()).sum());
+        if (pendingError != null) {
+            throw pendingError;
+        }
         printReport();
         if (verbose) {
             for (int i = 0; i < fps.size(); i++) {
@@ -246,11 +343,13 @@ public final class DpiMtMain {
         System.out.printf("║ TCP Packets:        %12d                             ║%n", stats.tcpPackets.get());
         System.out.printf("║ UDP Packets:        %12d                             ║%n", stats.udpPackets.get());
         System.out.println("╠══════════════════════════════════════════════════════════════╣");
-        System.out.printf("║ Forwarded:          %12d                             ║%n", stats.forwardedPackets.get());
+        System.out.printf("║ Writer-accepted records: %7d                             ║%n", stats.writerAcceptedRecords.get());
         System.out.printf("║ Dropped:            %12d                             ║%n", stats.droppedPackets.get());
 
         System.out.println("╠══════════════════════════════════════════════════════════════╣");
         System.out.println("║ THREAD STATISTICS                                            ║");
+        System.out.println("  FP forward decisions: " + fps.stream().mapToLong(fp -> fp.forwardDecisions).sum());
+        System.out.println("  FP drop decisions: " + fps.stream().mapToLong(fp -> fp.dropDecisions).sum());
         for (int i = 0; i < lbs.size(); i++) {
             System.out.printf("║   LB%d dispatched:   %12d                             ║%n", i, lbs.get(i).dispatched());
         }

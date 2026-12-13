@@ -54,7 +54,7 @@ public enum AppType {
             return Optional.empty();
         }
         for (AppType type : values()) {
-            if (type.displayName.equals(name) || type.name().equalsIgnoreCase(name)) {
+            if (type.displayName.equalsIgnoreCase(name) || type.name().equalsIgnoreCase(name)) {
                 return Optional.of(type);
             }
         }
@@ -72,7 +72,7 @@ public enum AppType {
         if (sni == null || sni.isEmpty()) {
             return UNKNOWN;
         }
-        String lower = sni.toLowerCase(Locale.ROOT);
+        String lower = HttpHostExtractor.normalizeFqdn(sni).toLowerCase(Locale.ROOT);
 
         if (lower.contains("youtube") || lower.contains("ytimg")
                 || lower.contains("youtu.be") || lower.contains("yt3.ggpht")) {

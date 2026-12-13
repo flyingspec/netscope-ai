@@ -23,9 +23,101 @@ final class TcpInspectionBuffer {
         }
     }
 
+    enum PartialStatus { COMPLETE, INCOMPLETE, INVALID }
+
+    record LineResult(PartialStatus status, byte[] data, int offset, int length, int consumed) {}
+
     void release(FiveTuple key) { pending.remove(key); }
     void clear() { pending.clear(); }
     int reservedBytes() { return pending.size() * PER_FLOW; }
+    boolean hasPartial(FiveTuple key) { return pending.containsKey(key); }
+    int partialStart(FiveTuple key) { return pending.get(key).start; }
+    boolean partialMatchesDirection(FiveTuple key, FiveTuple direction) {
+        Partial partial = pending.get(key);
+        return partial != null && partial.direction.equals(direction);
+    }
+
+    LineResult readDelimited(FiveTuple key, FiveTuple direction, int seq,
+                             byte[] seg, int segOff, int segEnd, byte[] delimiter) {
+        int segLen = segEnd - segOff;
+        Partial partial = pending.get(key);
+        if (partial != null) {
+            if (!partial.direction.equals(direction)) {
+                release(key);
+                return new LineResult(PartialStatus.INVALID, null, 0, 0, 0);
+            }
+            int index = seq - partial.start;
+            if (index < 0 || index > partial.used) {
+                release(key);
+                return new LineResult(PartialStatus.INVALID, null, 0, 0, 0);
+            }
+            int overlap = Math.min(partial.used - index, segLen);
+            if (!Arrays.equals(partial.data, index, index + overlap, seg, segOff, segOff + overlap)) {
+                release(key);
+                return new LineResult(PartialStatus.INVALID, null, 0, 0, 0);
+            }
+            if (overlap == segLen) {
+                return new LineResult(PartialStatus.INCOMPLETE, null, 0, 0, segLen);
+            }
+            int newOff = segOff + overlap;
+            int newLen = segLen - overlap;
+            int delEnd = findDelimiter(partial.data, partial.used, seg, newOff, segEnd, delimiter);
+            if (delEnd < 0) {
+                if (newLen > PER_FLOW - partial.used) {
+                    release(key);
+                    return new LineResult(PartialStatus.INVALID, null, 0, 0, 0);
+                }
+                System.arraycopy(seg, newOff, partial.data, partial.used, newLen);
+                partial.used += newLen;
+                return new LineResult(PartialStatus.INCOMPLETE, null, 0, 0, segLen);
+            }
+            int copyLen = delEnd - partial.used;
+            if (copyLen > PER_FLOW - partial.used) {
+                release(key);
+                return new LineResult(PartialStatus.INVALID, null, 0, 0, 0);
+            }
+            System.arraycopy(seg, newOff, partial.data, partial.used, copyLen);
+            int totalLen = partial.used + copyLen;
+            release(key);
+            return new LineResult(PartialStatus.COMPLETE, partial.data, 0, totalLen, overlap + copyLen);
+        }
+
+        int delEnd = findDelimiter(null, 0, seg, segOff, segEnd, delimiter);
+        if (delEnd >= 0) {
+            return new LineResult(PartialStatus.COMPLETE, seg, segOff, delEnd, delEnd);
+        }
+        if (segLen >= PER_FLOW || pending.size() >= PER_WORKER / PER_FLOW) {
+            return new LineResult(PartialStatus.INVALID, null, 0, 0, 0);
+        }
+        partial = new Partial(direction, seq);
+        System.arraycopy(seg, segOff, partial.data, 0, segLen);
+        partial.used = segLen;
+        pending.put(key, partial);
+        return new LineResult(PartialStatus.INCOMPLETE, null, 0, 0, segLen);
+    }
+
+    private static int findDelimiter(byte[] prefix, int prefixLen,
+                                     byte[] seg, int segOff, int segEnd, byte[] delimiter) {
+        int segLen = segEnd - segOff;
+        int total = prefixLen + segLen;
+        int dLen = delimiter.length;
+        int start = Math.max(0, prefixLen - (dLen - 1));
+        for (int i = start; i + dLen <= total; i++) {
+            boolean match = true;
+            for (int j = 0; j < dLen; j++) {
+                int idx = i + j;
+                byte b = idx < prefixLen ? prefix[idx] : seg[segOff + idx - prefixLen];
+                if (b != delimiter[j]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
+                return i + dLen;
+            }
+        }
+        return -1;
+    }
 
     PacketJob inspect(PacketJob job) {
         FiveTuple tuple = job.getTuple();

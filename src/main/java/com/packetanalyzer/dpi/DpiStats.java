@@ -16,7 +16,17 @@ public class DpiStats {
     public final AtomicLong erroredPackets = new AtomicLong();
     public final AtomicLong recordReadErrors = new AtomicLong();
     public final AtomicLong totalBytes = new AtomicLong(0);
-    public final AtomicLong forwardedPackets = new AtomicLong(0);
+    public final AtomicLong writerAcceptedRecords = new AtomicLong();
+    /** @deprecated Use writerAcceptedRecords. Both fields reference the same counter. */
+    @Deprecated public final AtomicLong forwardedPackets = writerAcceptedRecords;
+    private volatile long publishedRecords;
+
+    public long getPublishedRecords() { return publishedRecords; }
+
+    /** Record the result only after FilteredCapture has returned from final publication. */
+    public void recordPublication(boolean published) {
+        publishedRecords = published ? writerAcceptedRecords.get() : 0;
+    }
     public final AtomicLong droppedPackets = new AtomicLong(0);
     public final AtomicLong tcpPackets = new AtomicLong(0);
     public final AtomicLong udpPackets = new AtomicLong(0);
@@ -63,7 +73,7 @@ public class DpiStats {
 
     /** Verify the final counters after all workers have joined. */
     public boolean allRecordsAccountedFor() {
-        long outcomes = forwardedPackets.get() + droppedPackets.get() + skippedPackets.get() + erroredPackets.get();
+        long outcomes = writerAcceptedRecords.get() + droppedPackets.get() + skippedPackets.get() + erroredPackets.get();
         if (outcomes != totalPackets.get()) {
             System.err.println("Packet accounting mismatch: " + totalPackets.get() + " read, " + outcomes + " outcomes");
             return false;

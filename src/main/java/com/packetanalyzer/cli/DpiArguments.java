@@ -3,6 +3,7 @@ package com.packetanalyzer.cli;
 import com.packetanalyzer.dpi.AppType;
 import com.packetanalyzer.dpi.DpiEngine;
 import com.packetanalyzer.dpi.RuleManager;
+import com.packetanalyzer.util.IpUtils;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -15,11 +16,19 @@ final class DpiArguments {
     private String rules;
 
     static boolean help(String[] args) {
-        return List.of(args).contains("--help") || List.of(args).contains("-h");
+        return args.length == 1 && ("--help".equals(args[0]) || "-h".equals(args[0]));
+    }
+
+    static boolean isPathArgument(String value) {
+        return !value.isBlank() && !value.startsWith("-");
+    }
+
+    static boolean isMissingValue(String value) {
+        return value.isBlank() || value.startsWith("-");
     }
 
     static DpiArguments parse(String[] args) {
-        if (args.length < 2) {
+        if (args.length < 2 || !isPathArgument(args[0]) || !isPathArgument(args[1])) {
             throw new IllegalArgumentException("Input and output capture paths are required");
         }
         DpiArguments options = new DpiArguments();
@@ -29,7 +38,10 @@ final class DpiArguments {
                 options.config.setVerbose(true);
                 continue;
             }
-            if (++i == args.length || args[i].startsWith("--") || args[i].isBlank()) {
+            if ("--rules".equals(key) && options.rules != null) {
+                throw new IllegalArgumentException("Duplicate --rules option");
+            }
+            if (++i == args.length || isMissingValue(args[i])) {
                 throw new IllegalArgumentException("Missing value or unsupported option: " + key);
             }
             String value = args[i];
@@ -39,19 +51,21 @@ final class DpiArguments {
                 case "--flow-limit" -> options.config.setFlowLimit(positiveCount(value));
                 case "--fps" -> options.config.setFpsPerLb(positiveCount(value));
                 case "--block-ip" -> {
-                    String[] octets = value.split("\\.", -1);
-                    if (octets.length != 4) throw new IllegalArgumentException("Invalid IPv4 address: " + value);
-                    for (String octet : octets) {
-                        if (!octet.matches("[0-9]{1,3}") || Integer.parseInt(octet) > 255) {
-                            throw new IllegalArgumentException("Invalid IPv4 address: " + value);
-                        }
-                    }
+                    IpUtils.parseStrictIp(value);
                     options.ips.add(value);
                 }
                 case "--block-app" -> options.apps.add(AppType.fromString(value).orElseThrow(
                         () -> new IllegalArgumentException("Unknown application: " + value)));
-                case "--block-domain" -> options.domains.add(value);
-                case "--rules" -> options.rules = value;
+                case "--block-domain" -> {
+                    if (!RuleManager.isValidDomainRule(value)) {
+                        throw new IllegalArgumentException("Invalid domain rule: " + value);
+                    }
+                    options.domains.add(value);
+                }
+                case "--rules" -> {
+                    if (!isPathArgument(value)) throw new IllegalArgumentException("Expected rules file path");
+                    options.rules = value;
+                }
                 default -> throw new IllegalArgumentException("Unknown option: " + key);
             }
         }

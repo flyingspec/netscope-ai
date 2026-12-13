@@ -49,6 +49,9 @@ final class BidirectionalFlowTests {
             Path input = dir.resolve("flows.pcap");
             LifecycleTests.replay(dir);
             ProtocolTests.http(dir);
+            ProtocolTests.httpFraming(dir);
+            ProtocolTests.auditRegressions(dir);
+            ProtocolTests.hostAndSniValidation(dir);
             ProtocolTests.tls(dir);
             ProtocolTests.dns(dir);
             ProtocolTests.split(dir);
@@ -184,7 +187,7 @@ final class BidirectionalFlowTests {
                 String report = OfflineHardeningTests.runCli(dir, 0, cli, args.toArray(String[]::new));
                 OfflineHardeningTests.count(report, "Active Connections", flowCount);
                 OfflineHardeningTests.count(report, "Read", read);
-                OfflineHardeningTests.count(report, "Forwarded", forwarded.size());
+                OfflineHardeningTests.count(report, "Writer-accepted records", forwarded.size());
                 OfflineHardeningTests.count(report, cli.equals("DpiMtMain") ? "Dropped" : "Dropped/Blocked",
                         read - forwarded.size());
                 Set<String> owners = new HashSet<>();

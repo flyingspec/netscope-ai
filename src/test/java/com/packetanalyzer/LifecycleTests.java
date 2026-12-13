@@ -38,6 +38,8 @@ final class LifecycleTests {
         check(c.transport() == Connection.Transport.CLOSED && c.classified()
                 && c.getAction() == PacketAction.DROP, "Closure preserves evidence and policy");
         check(tracker.observe(packet(tuple, ACK, 9)) == c, "Trailing ACK stays on closed generation");
+        check(tracker.observe(packet(tuple, SYN | FIN, 9)) == c && c.getAction() == PacketAction.DROP
+                && c.transport() == Connection.Transport.CLOSED, "SYN+FIN must not reopen closed generation");
         Connection fresh = tracker.observe(packet(tuple, SYN, 10));
         check(fresh != c && !fresh.classified() && fresh.getAction() == PacketAction.FORWARD
                 && fresh.getPacketsOut() == 1 && fresh.getBytesIn() == 0, "Fresh tuple generation");

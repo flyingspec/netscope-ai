@@ -93,6 +93,10 @@ public class ConnectionTracker {
         return inspection.inspect(packet);
     }
 
+    synchronized TcpInspectionBuffer inspectionBuffer() {
+        return inspection;
+    }
+
     public synchronized Connection getConnection(FiveTuple tuple) {
         return connections.get(tuple.conversationKey());
     }
@@ -124,7 +128,7 @@ public class ConnectionTracker {
         recordBlockedPacket(conn);
     }
 
-    synchronized void recordBlockedPacket(Connection conn) {
+    public synchronized void recordBlockedPacket(Connection conn) {
         if (conn.markBlockedPacket()) {
             blockedCount++;
         }

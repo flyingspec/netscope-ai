@@ -18,6 +18,10 @@ public class PcapWriter implements AutoCloseable {
     public boolean open(String filename) {
         close();
         failed = false;
+        if (filename == null || filename.isBlank()) {
+            System.err.println("Error: Output PCAP file path must not be empty");
+            return false;
+        }
         try {
             outputStream = new BufferedOutputStream(new FileOutputStream(filename));
             return true;

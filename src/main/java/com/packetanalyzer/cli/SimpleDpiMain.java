@@ -1,9 +1,14 @@
 package com.packetanalyzer.cli;
 
 import com.packetanalyzer.dpi.AppType;
+import com.packetanalyzer.dpi.Connection;
+import com.packetanalyzer.dpi.ConnectionTracker;
 import com.packetanalyzer.dpi.DpiStats;
 import com.packetanalyzer.dpi.FiveTuple;
 import com.packetanalyzer.dpi.HttpHostExtractor;
+import com.packetanalyzer.dpi.PacketAction;
+import com.packetanalyzer.dpi.PacketJob;
+import com.packetanalyzer.dpi.ProtocolInspector;
 import com.packetanalyzer.dpi.RuleManager;
 import com.packetanalyzer.dpi.SniExtractor;
 import com.packetanalyzer.parser.ParsedPacket;
@@ -42,9 +47,15 @@ public final class SimpleDpiMain {
     private SimpleDpiMain() {}
 
     public static void main(String[] args) {
-        if (args.length < 2) {
+        if (DpiArguments.help(args)) {
             printUsage();
-            System.exit(1);
+            return;
+        }
+        if (args.length < 2 || !DpiArguments.isPathArgument(args[0]) || !DpiArguments.isPathArgument(args[1])) {
+            System.err.println("Input and output capture paths are required");
+            printUsage();
+            System.exit(2);
+            return;
         }
 
         String inputFile = args[0];
@@ -52,22 +63,28 @@ public final class SimpleDpiMain {
 
         RuleManager rules = new RuleManager();
 
-        for (int i = 2; i < args.length; i++) {
-            String arg = args[i];
-            if ("--block-ip".equals(arg) && i + 1 < args.length) {
-                rules.blockIP(args[++i]);
-            } else if ("--block-app".equals(arg) && i + 1 < args.length) {
-                String appName = args[++i];
-                AppType.fromString(appName).ifPresentOrElse(
-                        rules::blockApp,
-                        () -> System.err.println("[Rules] Unknown app: " + appName)
-                );
-            } else if ("--block-domain".equals(arg) && i + 1 < args.length) {
-                rules.blockDomain(args[++i]);
-            } else if ("--help".equals(arg) || "-h".equals(arg)) {
-                printUsage();
-                return;
+        try {
+            for (int i = 2; i < args.length; i++) {
+                String key = args[i];
+                if (!"--block-ip".equals(key) && !"--block-app".equals(key) && !"--block-domain".equals(key)) {
+                    throw new IllegalArgumentException("Unknown option: " + key);
+                }
+                if (++i == args.length || DpiArguments.isMissingValue(args[i])) {
+                    throw new IllegalArgumentException("Missing value for option: " + key);
+                }
+                String value = args[i];
+                switch (key) {
+                    case "--block-ip" -> rules.blockIP(value);
+                    case "--block-app" -> rules.blockApp(AppType.fromString(value).orElseThrow(
+                            () -> new IllegalArgumentException("Unknown application: " + value)));
+                    case "--block-domain" -> rules.blockDomain(value);
+                }
             }
+        } catch (IllegalArgumentException e) {
+            System.err.println(e.getMessage());
+            printUsage();
+            System.exit(2);
+            return;
         }
 
         System.out.println();
@@ -75,15 +92,19 @@ public final class SimpleDpiMain {
         System.out.println("║                    DPI ENGINE v1.0                           ║");
         System.out.println("╚══════════════════════════════════════════════════════════════╝\n");
 
-        boolean ok = FilteredCapture.process(inputFile, outputFile, (reader, writer) -> filter(reader, writer, rules));
+        DpiStats stats = new DpiStats();
+        boolean ok = FilteredCapture.process(inputFile, outputFile, (reader, writer) -> filter(reader, writer, rules, stats));
+        stats.recordPublication(ok);
+        System.out.println("Published records: " + stats.getPublishedRecords());
         if (!ok) System.exit(1);
         System.out.println("\nOutput written to: " + outputFile);
     }
 
-    private static boolean filter(PcapReader reader, PcapWriter writer, RuleManager rules) {
+    private static boolean filter(PcapReader reader, PcapWriter writer, RuleManager rules, DpiStats stats) {
         Map<FiveTuple, Flow> flows = new LinkedHashMap<>();
-        DpiStats stats = new DpiStats();
         Map<AppType, Long> appStats = new EnumMap<>(AppType.class);
+        ConnectionTracker dnsTracker = new ConnectionTracker(0);
+        ConnectionTracker httpTracker = new ConnectionTracker(0);
 
         try {
             System.out.println("[DPI] Processing packets...");
@@ -103,6 +124,17 @@ public final class SimpleDpiMain {
                 Flow flow = flows.computeIfAbsent(tuple, Flow::new);
                 flow.packets++;
                 flow.bytes += raw.getData().length;
+
+                Connection http = null;
+                if (parsed.isHasTcp() && (tuple.getDstPort() == 80 || tuple.getSrcPort() == 80)) {
+                    PacketJob job = PacketJob.fromParsed(raw, parsed, stats.totalPackets.get(), stats.getCaptureMicros());
+                    http = httpTracker.observe(job);
+                    if (tuple.getDstPort() == 80) {
+                        // Restore request evidence only from the current TCP generation.
+                        flow.appType = http.getAppType();
+                        flow.sni = http.getSni();
+                    }
+                }
 
                 if ((flow.appType == AppType.UNKNOWN || flow.appType == AppType.HTTPS)
                         && flow.sni.isEmpty() && parsed.isHasTcp() && parsed.getDestPort() == 443
@@ -140,18 +172,32 @@ public final class SimpleDpiMain {
                     }
                 }
 
-                if (!flow.blocked) {
-                    boolean blocked = rules.shouldBlock(
-                            tuple.getSrcIp(), tuple.getDstPort(), flow.appType, flow.sni).isPresent();
-                    if (blocked) {
-                        flow.blocked = true;
-                        System.out.print("[BLOCKED] " + parsed.getSrcIp() + " -> " + parsed.getDestIp()
-                                + " (" + flow.appType.getDisplayName());
-                        if (!flow.sni.isEmpty()) {
-                            System.out.print(": " + flow.sni);
-                        }
-                        System.out.println(")");
+                boolean wasBlocked = flow.blocked;
+                if (http != null && tuple.getDstPort() == 80) {
+                    http.setAppType(flow.appType);
+                    http.setSni(flow.sni);
+                }
+                // TCP requests to port 80 remain on the HTTP path, including when sourced from port 53.
+                if (http != null && http.getAction() == PacketAction.DROP) {
+                    flow.blocked = true;
+                } else if (flow.appType == AppType.DNS && (!parsed.isHasTcp() || tuple.getDstPort() != 80)) {
+                    PacketJob job = PacketJob.fromParsed(raw, parsed, stats.totalPackets.get(), stats.getCaptureMicros());
+                    flow.blocked = shouldBlockDns(job, flow, dnsTracker, rules);
+                } else if (http != null || !flow.blocked) {
+                    var reason = rules.shouldBlock(tuple.getSrcIp(), tuple.getDstPort(), flow.appType, flow.sni);
+                    flow.blocked = reason.isPresent();
+                    if (http != null && tuple.getDstPort() == 80
+                            && reason.isPresent() && reason.get().appliesToConversation()) {
+                        httpTracker.blockConnection(http);
                     }
+                }
+                if (!wasBlocked && flow.blocked) {
+                    System.out.print("[BLOCKED] " + parsed.getSrcIp() + " -> " + parsed.getDestIp()
+                            + " (" + flow.appType.getDisplayName());
+                    if (!flow.sni.isEmpty()) {
+                        System.out.print(": " + flow.sni);
+                    }
+                    System.out.println(")");
                 }
 
                 appStats.merge(flow.appType, 1L, Long::sum);
@@ -161,7 +207,7 @@ public final class SimpleDpiMain {
                 } else {
                     if (writer.writePacket(raw.getHeader().getTsSec(), raw.getHeader().getTsUsec(),
                             raw.getData(), raw.getHeader().getOrigLen())) {
-                        stats.forwardedPackets.incrementAndGet();
+                        stats.writerAcceptedRecords.incrementAndGet();
                     } else {
                         stats.erroredPackets.incrementAndGet();
                     }
@@ -173,8 +219,32 @@ public final class SimpleDpiMain {
         }
 
         System.out.print(stats.inputReport());
-        printReport(stats.totalPackets.get(), stats.forwardedPackets.get(), stats.droppedPackets.get(), flows, appStats);
+        printReport(stats.totalPackets.get(), stats.writerAcceptedRecords.get(), stats.droppedPackets.get(), flows, appStats);
         return stats.allRecordsAccountedFor();
+    }
+
+    private static boolean shouldBlockDns(PacketJob job, Flow flow, ConnectionTracker tracker, RuleManager rules) {
+        Connection connection = tracker.observe(job);
+        if (connection.getAction() == PacketAction.DROP) {
+            flow.sni = connection.getSni();
+            return true;
+        }
+
+        ProtocolInspector.inspect(job, connection, tracker);
+        Optional<RuleManager.BlockReason> reason = rules.shouldBlockPacket(
+                flow.tuple.getSrcIp(), flow.tuple.getDstPort(), connection.getAppType(),
+                connection.getSni(), connection.consumePacketHosts());
+        if (reason.isPresent()) {
+            var match = reason.get();
+            RuleManager.applyMatchedRuleMetadata(connection, match);
+            if (match.appliesToConversation()) {
+                tracker.blockConnection(connection);
+            } else {
+                tracker.recordBlockedPacket(connection);
+            }
+        }
+        flow.sni = connection.getSni();
+        return reason.isPresent();
     }
 
     private static void printReport(long totalPackets, long forwarded, long dropped,
@@ -184,7 +254,7 @@ public final class SimpleDpiMain {
         System.out.println("║                      PROCESSING REPORT                       ║");
         System.out.println("╠══════════════════════════════════════════════════════════════╣");
         System.out.printf("║ Total Packets:      %10d                               ║%n", totalPackets);
-        System.out.printf("║ Forwarded:          %10d                               ║%n", forwarded);
+        System.out.printf("║ Writer-accepted records: %5d                               ║%n", forwarded);
         System.out.printf("║ Dropped:            %10d                               ║%n", dropped);
         System.out.printf("║ Active Flows:       %10d                               ║%n", flows.size());
         System.out.println("╠══════════════════════════════════════════════════════════════╣");

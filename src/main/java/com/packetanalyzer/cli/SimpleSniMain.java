@@ -17,9 +17,14 @@ public final class SimpleSniMain {
     private SimpleSniMain() {}
 
     public static void main(String[] args) {
-        if (args.length < 1) {
+        if (DpiArguments.help(args)) {
+            System.out.println("Usage: java com.packetanalyzer.cli.SimpleSniMain <pcap_file>");
+            return;
+        }
+        if (args.length != 1 || !DpiArguments.isPathArgument(args[0])) {
             System.err.println("Usage: java com.packetanalyzer.cli.SimpleSniMain <pcap_file>");
-            System.exit(1);
+            System.exit(2);
+            return;
         }
 
         try (PcapReader reader = new PcapReader()) {

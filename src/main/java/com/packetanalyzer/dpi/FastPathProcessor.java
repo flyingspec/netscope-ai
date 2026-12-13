@@ -4,6 +4,7 @@ package com.packetanalyzer.dpi;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 
 /**
  * Fast Path Processor thread: performs flow tracking, payload DPI (SNI/HTTP/DNS),
@@ -18,12 +19,17 @@ public class FastPathProcessor {
 
     public record FPStats(
             long packetsProcessed,
-            long packetsForwarded,
-            long packetsDropped,
+            long forwardDecisions,
+            long dropDecisions,
             int connectionsTracked,
             long sniExtractions,
             long classificationHits
-    ) {}
+    ) {
+        /** @deprecated Use forwardDecisions(). */
+        @Deprecated public long packetsForwarded() { return forwardDecisions; }
+        /** @deprecated Use dropDecisions(). */
+        @Deprecated public long packetsDropped() { return dropDecisions; }
+    }
 
     private final int fpId;
     private final ThreadSafeQueue<PacketJob> inputQueue;
@@ -32,8 +38,8 @@ public class FastPathProcessor {
     private final PacketOutputCallback outputCallback;
 
     private final AtomicLong packetsProcessed = new AtomicLong(0);
-    private final AtomicLong packetsForwarded = new AtomicLong(0);
-    private final AtomicLong packetsDropped = new AtomicLong(0);
+    private final AtomicLong forwardDecisions = new AtomicLong(0);
+    private final AtomicLong dropDecisions = new AtomicLong(0);
     private final AtomicLong sniExtractions = new AtomicLong(0);
     private final AtomicLong classificationHits = new AtomicLong(0);
 
@@ -61,20 +67,34 @@ public class FastPathProcessor {
     public void start() { start(null); }
 
     void start(Thread.UncaughtExceptionHandler failureHandler) {
-        if (!running.compareAndSet(false, true)) {
-            return;
-        }
-        thread = new Thread(this::run, "DPI-FP-" + fpId);
-        thread.setUncaughtExceptionHandler(failureHandler);
-        thread.start();
-        System.out.println("[FP" + fpId + "] Started");
+        start(failureHandler, Thread::start);
     }
 
-    public void stop() {
+    synchronized void start(Thread.UncaughtExceptionHandler failureHandler, Consumer<Thread> starter) {
+        if (thread != null || inputQueue.isShutdown()) {
+            throw new IllegalStateException("FastPathProcessor can only be started once");
+        }
+        running.set(true);
+        try {
+            thread = new Thread(this::run, "DPI-FP-" + fpId);
+            thread.setUncaughtExceptionHandler(failureHandler);
+            starter.accept(thread);
+            System.out.println("[FP" + fpId + "] Started");
+        } catch (Throwable t) {
+            running.set(false);
+            inputQueue.shutdown();
+            if (thread != null && thread.isAlive()) {
+                OrderedOutput.join(thread);
+            }
+            throw t;
+        }
+    }
+
+    public synchronized void stop() {
+        inputQueue.shutdown();
         if (!running.compareAndSet(true, false)) {
             return;
         }
-        inputQueue.shutdown();
         if (thread != null) {
             OrderedOutput.join(thread);
         }
@@ -93,14 +113,13 @@ public class FastPathProcessor {
             packetsProcessed.incrementAndGet();
 
             PacketAction action = processPacket(job);
+            if (action == PacketAction.DROP) {
+                dropDecisions.incrementAndGet();
+            } else {
+                forwardDecisions.incrementAndGet();
+            }
             if (outputCallback != null) {
                 outputCallback.onPacketDecision(job, action);
-            }
-
-            if (action == PacketAction.DROP) {
-                packetsDropped.incrementAndGet();
-            } else {
-                packetsForwarded.incrementAndGet();
             }
         }
     }
@@ -108,6 +127,7 @@ public class FastPathProcessor {
     private PacketAction processPacket(PacketJob job) {
         Connection conn = connTracker.observe(job);
         if (conn.getAction() == PacketAction.DROP) {
+            conn.consumePacketHosts();
             return PacketAction.DROP;
         }
 
@@ -117,6 +137,9 @@ public class FastPathProcessor {
                 && conn.getAppType() != AppType.HTTPS && conn.getAppType() != AppType.UNKNOWN) {
             classificationHits.incrementAndGet();
         }
+        if (conn.getAction() == PacketAction.DROP) {
+            return PacketAction.DROP;
+        }
         return checkRules(job, conn);
     }
 
@@ -125,15 +148,17 @@ public class FastPathProcessor {
             return PacketAction.FORWARD;
         }
 
-        Optional<RuleManager.BlockReason> reason = ruleManager.shouldBlock(
+        Optional<RuleManager.BlockReason> reason = ruleManager.shouldBlockPacket(
                 job.getTuple().getSrcIp(),
                 job.getTuple().getDstPort(),
                 conn.getAppType(),
-                conn.getSni()
+                conn.getSni(),
+                conn.consumePacketHosts()
         );
 
         if (reason.isPresent()) {
             RuleManager.BlockReason br = reason.get();
+            RuleManager.applyMatchedRuleMetadata(conn, br);
             String label = switch (br.getType()) {
                 case IP -> "IP " + br.getDetail();
                 case APP -> "App " + br.getDetail();
@@ -162,8 +187,8 @@ public class FastPathProcessor {
     public FPStats getStats() {
         return new FPStats(
                 packetsProcessed.get(),
-                packetsForwarded.get(),
-                packetsDropped.get(),
+                forwardDecisions.get(),
+                dropDecisions.get(),
                 connTracker.getActiveCount(),
                 sniExtractions.get(),
                 classificationHits.get()

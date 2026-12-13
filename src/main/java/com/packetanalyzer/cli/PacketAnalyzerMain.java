@@ -22,20 +22,36 @@ public final class PacketAnalyzerMain {
     private PacketAnalyzerMain() {}
 
     public static void main(String[] args) {
-        System.out.println("====================================");
-        System.out.println("     Packet Analyzer v1.0");
-        System.out.println("====================================\n");
-
-        if (args.length < 1) {
+        if (DpiArguments.help(args)) {
             printUsage();
-            System.exit(1);
+            return;
+        }
+        if (args.length < 1 || args.length > 2 || !DpiArguments.isPathArgument(args[0])) {
+            System.err.println("A single input capture path and optional packet limit are required");
+            printUsage();
+            System.exit(2);
+            return;
         }
 
         String filename = args[0];
         int maxPackets = -1;
-        if (args.length >= 2) {
-            maxPackets = Integer.parseInt(args[1]);
+        if (args.length == 2) {
+            try {
+                maxPackets = Integer.parseInt(args[1]);
+                if (maxPackets <= 0) {
+                    throw new IllegalArgumentException("max_packets must be positive");
+                }
+            } catch (IllegalArgumentException e) {
+                System.err.println("Invalid max_packets value: " + args[1]);
+                printUsage();
+                System.exit(2);
+                return;
+            }
         }
+
+        System.out.println("====================================");
+        System.out.println("     Packet Analyzer v1.0");
+        System.out.println("====================================\n");
 
         try (PcapReader reader = new PcapReader()) {
             if (!reader.open(filename)) {

@@ -50,7 +50,12 @@ public final class PacketAnalyzerTestSuite {
     public static void main(String[] args) throws Exception {
         testIpUtils();
         testFiveTuple();
+        testAppTypeLookup();
         testRuleManager();
+        RuleManagerPolicyTests.domains();
+        RuleManagerPolicyTests.snapshots();
+        RuleManagerPolicyTests.ports();
+        passed += com.packetanalyzer.dpi.EngineConfigurationTests.run();
         testHttpAndDnsExtractors();
         testThreadSafeQueue();
         testConnectionTracker();
@@ -89,6 +94,20 @@ public final class PacketAnalyzerTestSuite {
         check(rev.getSrcPort() == 443 && rev.getDstPort() == 54321, "FiveTuple reverse port mismatch");
         check(fwd.equals(new FiveTuple(src, dst, 54321, 443, 6)), "FiveTuple equals failed");
         check(fwd.hashCode() == new FiveTuple(src, dst, 54321, 443, 6).hashCode(), "FiveTuple hashCode failed");
+    }
+
+    static void testAppTypeLookup() {
+        for (String name : List.of("Twitter/X", "twitter/x", "TWITTER/X", "tWiTtEr/x", "TwItTeR/X")) {
+            check(AppType.fromString(name).orElse(null) == AppType.TWITTER, "Resolve display name " + name);
+        }
+        check(AppType.fromString("tWiTtEr").orElse(null) == AppType.TWITTER, "Resolve Twitter enum name");
+        check(AppType.fromString("YouTube").orElse(null) == AppType.YOUTUBE, "Resolve YouTube display name");
+        check(AppType.fromString("gOoGlE").orElse(null) == AppType.GOOGLE, "Resolve mixed-case Google");
+        check(AppType.fromString("iNsTaGrAm").orElse(null) == AppType.INSTAGRAM, "Resolve mixed-case Instagram");
+        check(AppType.fromString("dns").orElse(null) == AppType.DNS, "Resolve lowercase DNS");
+        check(AppType.fromString(null).isEmpty(), "Reject missing app name");
+        check(AppType.fromString("").isEmpty(), "Reject empty app name");
+        check(AppType.fromString(" \t").isEmpty(), "Reject blank app name");
     }
 
     private static void testRuleManager() throws IOException {
@@ -225,7 +244,7 @@ public final class PacketAnalyzerTestSuite {
             checkReportCount(report, "Total Packets", 4);
             checkReportCount(report, "TCP Packets", 3);
             checkReportCount(report, "UDP Packets", 1);
-            checkReportCount(report, "Forwarded", 3);
+            checkReportCount(report, "Writer-accepted records", 3);
             checkReportCount(report, "Dropped", 1);
             check(report.contains("blocked.test -> HTTPS"), "Report should identify the blocked TLS hostname");
             check(report.contains("allowed.test -> HTTPS"), "Report should identify the allowed TLS hostname");

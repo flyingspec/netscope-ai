@@ -51,7 +51,7 @@ public final class OrderedOutput implements Thread.UncaughtExceptionHandler {
             if (decision.action() == PacketAction.DROP) {
                 stats.droppedPackets.incrementAndGet();
             } else if (writer.writePacket(packet.getTsSec(), packet.getTsUsec(), packet.getData(), packet.getOriginalLength())) {
-                stats.forwardedPackets.incrementAndGet();
+                stats.writerAcceptedRecords.incrementAndGet();
             } else {
                 fail(new IllegalStateException("Filtered capture write failed"));
                 break;
